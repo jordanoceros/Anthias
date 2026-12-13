@@ -14,10 +14,11 @@ from pathlib import Path
 from unittest import mock
 
 import pytest
+from anthias_native import backup as native_backup
 from django.http import StreamingHttpResponse
 
 from anthias_common.utils import STAGED_UPLOAD_DIR
-from anthias_server.lib import backup_helper
+from anthias_server.lib import backup_helper, backup_paths
 from anthias_server.lib.backup_helper import (
     BACKUP_MANIFEST_NAME,
     BackupRecoverError,
@@ -33,6 +34,25 @@ from anthias_server.lib.backup_helper import (
     static_dir,
     stream_backup,
 )
+
+
+@pytest.fixture(params=['rust', 'python'])
+def member_checks(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Run every test here against both member-check implementations.
+
+    The Rust version (``anthias_native.backup``) is the default; the
+    Python one (``backup_paths``) is the ``ANTHIAS_NATIVE_DISABLE``
+    fallback. Both have to pass the whole suite.
+    """
+    implementation = {'rust': native_backup, 'python': backup_paths}
+    monkeypatch.setattr(
+        backup_helper, '_member_checks', implementation[request.param]
+    )
+
+
+pytestmark = pytest.mark.usefixtures('member_checks')
 
 
 @pytest.fixture
@@ -76,6 +96,48 @@ def test_recover(backup_home: str) -> None:
     assert path.isfile(file_path)
     recover(file_path)
     assert not path.isfile(file_path)
+
+
+@pytest.mark.django_db
+def test_recover_revokes_restored_tokens_and_pairings(
+    backup_home: str,
+) -> None:
+    from django.contrib.auth.models import User
+
+    from anthias_server.app.models import ApiToken, ManagementController
+    from anthias_server.lib import api_tokens, management
+
+    user = User.objects.create_user(
+        username='op', password='pw-for-tests'
+    )  # NOSONAR
+    with mock.patch.object(api_tokens, 'tokens_enabled', return_value=True):
+        token, _ = api_tokens.create_token(user, 'script')
+        ctoken, _ = api_tokens.create_token(user, 'Controller: Lobby')
+    ManagementController.objects.create(
+        name='Lobby', url='https://c:8443', fingerprint='c' * 64, token=ctoken
+    )
+    with (
+        mock.patch.object(management, 'apply_caddy', return_value=True),
+        mock.patch.object(management, '_set_management_enabled'),
+    ):
+        backup_helper._forget_restored_credentials()
+    assert not ApiToken.objects.filter(revoked_at__isnull=True).exists()
+    assert not ManagementController.objects.exists()
+    token.refresh_from_db()
+    assert token.revoked_at is not None
+
+
+def test_recover_forgets_credentials_only_when_a_database_came_back(
+    backup_home: str,
+) -> None:
+    archive_name = create_backup()
+    file_path = path.join(backup_home, static_dir, archive_name)
+    with mock.patch.object(
+        backup_helper, '_forget_restored_credentials'
+    ) as forget:
+        recover(file_path)
+    # The fixture home has no database, so nothing was restored.
+    forget.assert_not_called()
 
 
 def test_backup_archive_name_falls_back_on_empty_name() -> None:
@@ -495,6 +557,64 @@ def test_recover_writes_only_runtime_files(backup_home: str) -> None:
     assert not path.exists(path.join(a, 'evil.sh'))
 
 
+def test_recover_swaps_assets_atomically(backup_home: str) -> None:
+    """A restore must not rewrite an asset in place.
+
+    The viewer fetches assets over ``/anthias_assets/<name>`` while a
+    restore is running, and Django's ``FileResponse`` declares
+    ``Content-Length`` from the file as it stands when the response is
+    built, then streams that same open fd to EOF. Truncating and
+    refilling the path under a live reader therefore both corrupts what
+    the viewer renders and breaks the promised length — overrunning it
+    when the restored copy is larger (uvicorn: "Response content longer
+    than Content-Length", Sentry ANTHIAS-37) and falling short when it
+    is smaller. Staging to a sibling and renaming makes the swap one
+    inode change, so an in-flight response is unaffected.
+    """
+    asset_dir = path.join(backup_home, 'anthias_assets')
+    target = path.join(asset_dir, 'pic.jpg')
+    old_bytes = b'OLD'
+    new_bytes = b'NEW' * 100  # deliberately larger than what it replaces
+    with open(target, 'wb') as f:
+        f.write(old_bytes)
+    old_inode = os.stat(target).st_ino
+
+    archive = path.join(backup_home, 'assets.tar.gz')
+    with tarfile.open(archive, 'w:gz') as tar:  # NOSONAR
+        _stage_legit_layout(tar)
+        _add_file_member(tar, 'anthias_assets/pic.jpg', new_bytes)
+
+    # Stands in for the response that is already streaming this asset.
+    with open(target, 'rb') as inflight:
+        recover(archive)
+        assert inflight.read() == old_bytes
+        assert os.fstat(inflight.fileno()).st_size == len(old_bytes)
+
+    assert os.stat(target).st_ino != old_inode
+    with open(target, 'rb') as f:
+        assert f.read() == new_bytes
+    # The staging name is gone — no debris for the cleanup() sweep.
+    assert os.listdir(asset_dir) == ['pic.jpg']
+
+
+def test_extract_asset_refuses_path_outside_home(backup_home: str) -> None:
+    """_extract_asset_atomically re-checks containment itself rather than
+    trusting its caller, so an entry that escapes home never reaches
+    os.replace even if _safe_tar_member were bypassed."""
+    archive = path.join(backup_home, 'escape.tar.gz')
+    with tarfile.open(archive, 'w:gz') as tar:  # NOSONAR
+        _add_file_member(tar, 'anthias_assets/../../escape.jpg', b'X')
+
+    with tarfile.open(archive, 'r:gz') as tar:
+        member = tar.getmembers()[0]
+        with pytest.raises(BackupRecoverError):
+            backup_helper._extract_asset_atomically(
+                tar, member, backup_home, {'path': backup_home}
+            )
+
+    assert not path.exists(path.join(path.dirname(backup_home), 'escape.jpg'))
+
+
 def test_backup_ships_only_runtime_files(backup_home: str) -> None:
     """A backup captures the runtime whitelist and nothing else. Config,
     DB, default-asset manifest, db backups and assets are kept; the
@@ -515,6 +635,11 @@ def test_backup_ships_only_runtime_files(backup_home: str) -> None:
         path.join(a, 'anthias.db-shm'): b'SHM',
         path.join(a, 'anthias.db-journal'): b'JOURNAL',
         path.join(a, 'ssl', 'key.pem'): b'PRIVKEY',
+        # A multi-screen controller's CA, and a managed screen's
+        # certificates: tied to this device, never in a backup.
+        path.join(a, 'ssl', 'controller', 'ca.key'): b'CAKEY',
+        path.join(a, 'ssl', 'controller', 'ca.crt'): b'CA',
+        path.join(a, 'ssl', 'node', 'managed-client.crt'): b'CERT',
         path.join(a, 'playback-stats.log'): b'log',
         path.join(a, 'id_ed25519'): b'PRIVKEY',
         path.join(a, 'anthias.conf.tmp'): b'sidecar',
@@ -1188,7 +1313,10 @@ def test_recover_clears_the_stale_wal_when_a_later_member_fails(
     def extract(
         self: tarfile.TarFile, member: tarfile.TarInfo, **kwargs: object
     ) -> None:
-        if member.name == 'anthias_assets/after-the-db.bin':
+        # Matched by prefix, not by exact name: an asset is extracted
+        # under a staging name and renamed into place, so the member
+        # this sees is '.restore-<hex>.tmp', not the archived name.
+        if member.name.startswith('anthias_assets/'):
             raise OSError('disk full')
         real_extract(self, member, **kwargs)  # type: ignore[arg-type]
 
@@ -1302,3 +1430,170 @@ def test_backup_falls_back_when_the_database_stays_locked(
     archive = path.join(backup_home, static_dir, result['archive'])
     with tarfile.open(archive) as tar:
         assert tar.getnames().count('.anthias/anthias.db') == 1
+
+
+def _archive_with_database(
+    backup_home: str, tmp_path: Path, marker: str, *, wal: bool = True
+) -> str:
+    """An archive whose database holds ``marker``, built off to the side."""
+    archived_db = str(tmp_path / f'archived-{marker}.db')
+    if wal:
+        _write_wal_database(archived_db, marker)
+    else:
+        conn = sqlite3.connect(archived_db)
+        try:
+            conn.execute('CREATE TABLE marker (value TEXT)')
+            conn.execute('INSERT INTO marker VALUES (?)', (marker,))
+            conn.commit()
+        finally:
+            conn.close()
+    archive = path.join(backup_home, f'db-{marker}.tar.gz')
+    with tarfile.open(archive, 'w:gz') as tar:  # NOSONAR
+        _stage_legit_layout(tar)
+        tar.add(archived_db, arcname='.anthias/anthias.db')
+    return archive
+
+
+def test_recover_keeps_open_connections_working(
+    backup_home: str, tmp_path: Path
+) -> None:
+    """Connections open on the live database before a restore still
+    read and write it afterwards, and see the restored contents.
+
+    The server holds one connection per worker thread, and Celery and
+    the viewer hold their own. Writing the archived file over the live
+    one and deleting its sidecars left those handles on a WAL index
+    that was gone, so the first write after the restore broke them all
+    with ``disk I/O error``.
+    """
+    db_path = path.join(backup_home, '.anthias', 'anthias.db')
+    archive = _archive_with_database(backup_home, tmp_path, 'restored')
+    _write_wal_database(db_path, 'device')
+
+    idle = sqlite3.connect(db_path)
+    writer = sqlite3.connect(db_path)
+    try:
+        idle.execute('SELECT * FROM marker').fetchall()
+        writer.execute("INSERT INTO marker VALUES ('before-restore')")
+        writer.commit()
+
+        recover(archive)
+
+        # What _forget_restored_credentials does right after a restore.
+        fresh = sqlite3.connect(db_path)
+        try:
+            fresh.execute("INSERT INTO marker VALUES ('after-restore')")
+            fresh.commit()
+        finally:
+            fresh.close()
+
+        for name, conn in (('idle', idle), ('writer', writer)):
+            conn.execute('INSERT INTO marker VALUES (?)', (name,))
+            conn.commit()
+            rows = [r[0] for r in conn.execute('SELECT value FROM marker')]
+            assert rows[:2] == ['restored', 'after-restore'], rows
+            assert 'device' not in rows and 'before-restore' not in rows
+    finally:
+        idle.close()
+        writer.close()
+
+
+def test_recover_keeps_the_live_database_in_wal_mode(
+    backup_home: str, tmp_path: Path
+) -> None:
+    """An archive from a device on the rollback journal is restored into
+    a WAL database without switching it out of WAL under the
+    connections that rely on it."""
+    db_path = path.join(backup_home, '.anthias', 'anthias.db')
+    archive = _archive_with_database(
+        backup_home, tmp_path, 'from-rollback', wal=False
+    )
+    _write_wal_database(db_path, 'device')
+
+    recover(archive)
+
+    conn = sqlite3.connect(db_path)
+    try:
+        mode = conn.execute('PRAGMA journal_mode').fetchone()[0]
+    finally:
+        conn.close()
+    assert mode == 'wal'
+    assert _read_marker(db_path) == 'from-rollback'
+
+
+def test_recover_leaves_no_staged_database_behind(
+    backup_home: str, tmp_path: Path
+) -> None:
+    db_path = path.join(backup_home, '.anthias', 'anthias.db')
+    archive = _archive_with_database(backup_home, tmp_path, 'restored')
+    _write_wal_database(db_path, 'device')
+
+    recover(archive)
+
+    leftovers = [
+        name
+        for name in os.listdir(path.join(backup_home, '.anthias'))
+        if name.startswith('.restore-')
+    ]
+    assert leftovers == []
+
+
+def test_recover_refuses_a_database_member_that_is_not_one(
+    backup_home: str,
+) -> None:
+    """A database member that is not SQLite never replaces a working
+    database."""
+    db_path = path.join(backup_home, '.anthias', 'anthias.db')
+    _write_wal_database(db_path, 'device')
+    archive = path.join(backup_home, 'garbage-db.tar.gz')
+    with tarfile.open(archive, 'w:gz') as tar:  # NOSONAR
+        _stage_legit_layout(tar)
+        _add_file_member(tar, '.anthias/anthias.db', b'not a database')
+
+    with pytest.raises(BackupRecoverError, match='not a database'):
+        recover(archive)
+
+    assert _read_marker(db_path) == 'device'
+    assert not [
+        name
+        for name in os.listdir(path.join(backup_home, '.anthias'))
+        if name.startswith('.restore-')
+    ]
+
+
+def test_recover_gives_up_on_a_database_that_stays_locked(
+    backup_home: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``Connection.backup()`` retries a busy destination forever; the
+    restore must stop at its timeout and leave the database as it was.
+    """
+    monkeypatch.setattr(backup_helper, '_RESTORE_TIMEOUT_S', 0.2)
+    db_path = path.join(backup_home, '.anthias', 'anthias.db')
+    archive = _archive_with_database(backup_home, tmp_path, 'restored')
+    conn = sqlite3.connect(db_path)
+    conn.execute('CREATE TABLE marker (value TEXT)')
+    conn.execute("INSERT INTO marker VALUES ('device')")
+    conn.commit()
+    conn.close()
+
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    writer.execute('BEGIN EXCLUSIVE')
+    result: dict[str, BaseException] = {}
+
+    def run() -> None:
+        try:
+            recover(archive)
+        except BaseException as exc:
+            result['error'] = exc
+
+    try:
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout=10)
+        assert not worker.is_alive(), 'restore blocked on a locked database'
+    finally:
+        writer.rollback()
+        writer.close()
+
+    assert isinstance(result.get('error'), BackupRecoverError)
+    assert _read_marker(db_path) == 'device'

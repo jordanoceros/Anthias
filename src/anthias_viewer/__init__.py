@@ -1,3 +1,4 @@
+import ipaddress
 import json
 import logging
 import os
@@ -29,18 +30,49 @@ import redis.exceptions
 import requests
 import sh as sh
 
-from anthias_common import smart, storage_health
+from anthias_common import smart, storage_health, touch_stats
 from anthias_common.board import is_low_ram_device
 from anthias_common.http import get_anthias_product_token
 from anthias_server.lib import cec, cec_client
 from anthias_server.settings import LISTEN, PORT, ReplySender, settings
 from anthias_viewer import media_player as _media_player_module
 from anthias_viewer.constants import BLACK_SCREEN as BLACK_SCREEN
+from anthias_viewer.constants import (
+    BOOT_SPLASH_WIFI_CHECK_S as BOOT_SPLASH_WIFI_CHECK_S,
+)
 from anthias_viewer.constants import EMPTY_PL_DELAY as EMPTY_PL_DELAY
+from anthias_viewer.constants import HOTSPOT_PAGE_URL as HOTSPOT_PAGE_URL
+from anthias_viewer.constants import (
+    NETWORK_IP_ADDRESSES_URL as NETWORK_IP_ADDRESSES_URL,
+)
+from anthias_viewer.constants import (
+    POST_WIFI_SETUP_ADDRESS_POLL_S as POST_WIFI_SETUP_ADDRESS_POLL_S,
+)
+from anthias_viewer.constants import (
+    POST_WIFI_SETUP_ADDRESS_TIMEOUT_S as POST_WIFI_SETUP_ADDRESS_TIMEOUT_S,
+)
+from anthias_viewer.constants import (
+    REACHABILITY_STALE_AFTER_S as REACHABILITY_STALE_AFTER_S,
+)
 from anthias_viewer.constants import SERVER_WAIT_TIMEOUT as SERVER_WAIT_TIMEOUT
 from anthias_viewer.constants import SPLASH_DELAY as SPLASH_DELAY
+from anthias_viewer.constants import (
+    SPLASH_PAGE_IP_POLL_WINDOW_S as SPLASH_PAGE_IP_POLL_WINDOW_S,
+)
 from anthias_viewer.constants import SPLASH_PAGE_URL as SPLASH_PAGE_URL
 from anthias_viewer.constants import STANDBY_SCREEN as STANDBY_SCREEN
+from anthias_viewer.constants import (
+    WIFI_SETUP_BOOT_POLL_INTERVAL_S as WIFI_SETUP_BOOT_POLL_INTERVAL_S,
+)
+from anthias_viewer.constants import (
+    WIFI_SETUP_BOOT_POLL_WINDOW_S as WIFI_SETUP_BOOT_POLL_WINDOW_S,
+)
+from anthias_viewer.constants import (
+    WIFI_SETUP_POLL_INTERVAL_S as WIFI_SETUP_POLL_INTERVAL_S,
+)
+from anthias_viewer.constants import (
+    WIFI_SETUP_STATUS_URL as WIFI_SETUP_STATUS_URL,
+)
 from anthias_viewer.media_player import MediaPlayerProxy
 from anthias_viewer.playback import (
     navigate_to_asset,
@@ -76,7 +108,10 @@ from anthias_common.utils import (
 from anthias_server.app.models import (
     Asset,
     clamp_duration,
+    clamp_idle_timeout,
     clamp_refresh_interval,
+    is_interactive,
+    normalize_allowed_sites,
     normalize_asset_headers,
 )
 from anthias_server.django_project.settings import (
@@ -98,6 +133,10 @@ current_browser_url: str | None = None
 # currently-displayed asset (URI unchanged) still re-issues the load
 # with the new policy instead of being swallowed by the URI dedup.
 current_browser_skip_ssl: bool = False
+# Whether the page on screen was loaded in the webview's isolated
+# (interactive) profile, SIRI-2498. Part of the reload key in
+# view_webpage, like the skip-SSL flag.
+current_browser_isolated: bool = False
 # Latched True->False on the first failure of ``setReloadInterval`` —
 # version skew between the running viewer and the AnthiasViewer
 # binary persists for the lifetime of the viewer process, so once we
@@ -116,6 +155,26 @@ current_browser_headers: dict[str, str] = {}
 # predates it raises UnknownMethod once, after which we stop paying the
 # D-Bus round-trip until the viewer restarts.
 _webview_supports_set_request_headers: bool = True
+# Same latch for the interactive (touch) slots added for SIRI-2498:
+# ``setInteractive`` / ``msSinceInput`` / ``resetSession``. An older
+# AnthiasViewer has no input gate at all, so interactive assets simply
+# play as ordinary webpages until the webview restarts.
+_webview_supports_interactive: bool = True
+# Same, for the ``blockedTapCount`` slot touch to start reads.
+_webview_supports_tap_count: bool = True
+# How often the viewer asks the webview how long ago the page was last
+# touched while an interactive asset is on screen.
+INTERACTIVE_POLL_S = 1.0
+# How often the viewer checks for a touch on a non-interactive asset when
+# a touch home asset is set (touch to start). Short, so the jump feels
+# immediate; the D-Bus call is a cheap counter read.
+TOUCH_WAKE_POLL_S = 0.5
+# Set by the subscriber thread when the rotation changes on a screen with
+# a touchscreen; consumed at the top of asset_loop (SIRI-2498).
+_touch_rotation_restart_pending: bool = False
+# udev entries the start script copied into the container
+# (bin/lib/viewer/common.sh viewer_setup_touch_input).
+TOUCH_UDEV_GLOB = '/run/udev/data/c13:*'
 # Version-skew latch for the ``skipSslVerify`` argument added to the
 # ``loadPage`` / ``loadImage`` slots in this release. An AnthiasViewer
 # binary that predates it exposes only the 1-arg slots, so the 2-arg
@@ -209,6 +268,36 @@ _empty_playlist_logged: bool = False
 # logs once per offender instead of ~2 lines/second. Holds
 # "<asset_id>:<uri>" so a changed URI on the same row still reports.
 _unavailable_asset_logged: str | None = None
+
+# Set by the wifi-setup reporter thread, read by asset_loop. A plain
+# bool rather than a lock-guarded structure: CPython writes it
+# atomically, a tick that reads the previous value simply shows the
+# right screen one tick later, and the alternative -- the display
+# thread blocking on a lock held across an HTTP call -- is worse than
+# anything it would prevent.
+_wifi_setup_active: bool = False
+
+# Edge latch for the log line, so a portal left up for its full
+# 15-minute window writes two lines instead of ~180.
+_wifi_setup_logged: bool = False
+
+# Armed by the reporter when a portal run ends, consumed once by
+# asset_loop. A device that just joined a network from the setup
+# portal has never shown its address: the boot splash ran minutes
+# earlier, while the only interface up was the device's own access
+# point, so the one screen carrying the admin URL went past before
+# there was an address to put on it (GH #3411). This replays it.
+_wifi_setup_splash_pending: bool = False
+_wifi_setup_splash_showing: bool = False
+_wifi_setup_splash_lock = Lock()
+
+# The setup portal's own address, from the last answer that said a
+# portal was up. Once the portal ends nothing strips it from the
+# address list any more, and the resolvers behind that list are caches
+# that can lag the interface by a few seconds -- so without this the
+# address the device just stopped being reachable on would end the
+# wait for one it is.
+_wifi_setup_portal_gateway: str | None = None
 
 
 def _rotation_value() -> int:
@@ -900,6 +989,11 @@ WAYLAND_SOCKET_PROBE_TIMEOUT_SECONDS = 0.2
 WEBVIEW_OUTPUT_DRAIN_TIMEOUT_SECONDS = 1.0
 WEBVIEW_OUTPUT_DRAIN_POLL_SECONDS = 0.05
 
+# How much of a hung webview's output the handshake-timeout error
+# quotes. Sentry cuts long messages off at the end, which is exactly
+# where the useful lines are, so stay well under its limit.
+WEBVIEW_TIMEOUT_TAIL_CHARS = 2000
+
 # The well-known bus name AnthiasViewer registers on the session bus.
 # Must stay in lockstep with registerService("anthias.viewer") in
 # src/anthias_webview/src/main.cpp.
@@ -1420,6 +1514,42 @@ def _describe_webview_exit(candidate: Any) -> str:
         return f'killed by signal {-code} ({code})'
 
 
+# How much of a dead webview's output to quote in a log line. The full
+# 64 KiB sink would not survive as a Sentry breadcrumb; the cause of an
+# init death is in its last few lines.
+WEBVIEW_DEATH_TAIL_CHARS = 2000
+
+
+def _describe_dead_webview() -> str:
+    """Exit status and output tail of the webview ``setup()`` lost.
+
+    ``_spawn_webview_once`` names both when the webview dies *before*
+    the handshake. A death *after* it — between the handshake and
+    ``setup()``'s ``bus.get`` — surfaces only as a D-Bus
+    ``ServiceUnknown`` / ``NoReply``, which says that the process went
+    away but never why. On a board that dies there on every spawn (an
+    x86 VM in Sentry ANTHIAS-3, ~1 spawn/s) those GErrors were the whole
+    record, so whether it is a GL-context failure, a signal or a clean
+    refusal could only be guessed at. Never raises: it runs on the path
+    that is already reporting a failure.
+    """
+    try:
+        candidate = browser
+        if candidate is None:
+            return 'no webview process recorded'
+        if candidate.is_alive():
+            status = 'process still running'
+        else:
+            status = _describe_webview_exit(candidate)
+        output = _webview_output
+        if output is None:
+            return status
+        tail = _drain_webview_output(output)[-WEBVIEW_DEATH_TAIL_CHARS:]
+        return f'{status}; output tail: {tail.strip() or "<empty>"}'
+    except Exception as exc:
+        return f'webview state unavailable: {exc!r}'
+
+
 def _spawn_webview_once(startup_timeout: float) -> Any:
     """Spawn AnthiasViewer once and block until it registers on D-Bus.
 
@@ -1532,7 +1662,27 @@ def _spawn_webview_once(startup_timeout: float) -> Any:
             if survived
             else ''
         )
+        + '; '
+        + _webview_output_tail(_drain_webview_output(output))
     )
+
+
+def _webview_output_tail(text: str) -> str:
+    """Quote the end of a hung webview's output for the launch error.
+
+    A webview that never handshakes is otherwise reported with no
+    evidence at all, so a stall in Qt platform init, a wait on the
+    compositor and a hang in WebEngine startup all read the same in
+    Sentry. The tail is where Qt stopped, and keeping only the tail
+    stops a chatty launch from pushing it past Sentry's message cap.
+    An empty sink is named too: a process that printed nothing never
+    reached Qt at all.
+    """
+    if not text.strip():
+        return 'it printed no output'
+    if len(text) <= WEBVIEW_TIMEOUT_TAIL_CHARS:
+        return 'stdout: ' + text
+    return 'stdout tail: ...' + text[-WEBVIEW_TIMEOUT_TAIL_CHARS:]
 
 
 def load_browser(
@@ -1548,6 +1698,7 @@ def load_browser(
     """
     global browser, _webview_supports_set_reload_interval
     global _webview_supports_set_request_headers, _webview_supports_ssl_arg
+    global _webview_supports_interactive, _webview_supports_tap_count
     global _last_applied_rotation, current_browser_url, current_browser_headers
     global _last_applied_dark_mode, current_browser_skip_ssl
     logger.info('Loading browser...')
@@ -1586,6 +1737,9 @@ def load_browser(
     # Same re-probe for the custom-headers slot (#2215): a webview
     # restart may bring up a binary that now supports setRequestHeaders.
     _webview_supports_set_request_headers = True
+    # Same for the interactive (touch) slots (SIRI-2498).
+    _webview_supports_interactive = True
+    _webview_supports_tap_count = True
     # And the same re-probe for the loadPage/loadImage skipSslVerify arg.
     _webview_supports_ssl_arg = True
 
@@ -1631,6 +1785,8 @@ def load_browser(
     # the flag rather than assume the previous process's policy carried
     # over.
     current_browser_skip_ssl = False
+    global current_browser_isolated
+    current_browser_isolated = False
 
     # Retry the spawn with capped exponential backoff so a board that
     # intermittently crashes during Qt/WebEngine init self-heals on a
@@ -1887,10 +2043,7 @@ def _apply_request_headers(headers: dict[str, str]) -> bool:
         browser_bus.setRequestHeaders(payload)
         return True
     except Exception as exc:
-        message = str(exc)
-        method_missing = (
-            'UnknownMethod' in message or 'no such method' in message.lower()
-        )
+        method_missing = _dbus_method_missing(exc)
         if method_missing:
             _webview_supports_set_request_headers = False
             logger.warning(
@@ -1907,14 +2060,286 @@ def _apply_request_headers(headers: dict[str, str]) -> bool:
         return False
 
 
+def _dbus_method_missing(exc: Exception) -> bool:
+    message = str(exc)
+    return 'UnknownMethod' in message or 'no such method' in message.lower()
+
+
+def _interactive_call(name: str, *args: Any) -> tuple[bool, Any]:
+    """Call one of the interactive (touch) webview slots (SIRI-2498).
+
+    Returns ``(ok, result)``. Version-skew tolerant like
+    ``setRequestHeaders``: a webview that predates the slots latches
+    the capability off until it is respawned; any other failure is
+    transient and reported as ``ok=False`` without latching.
+    """
+    global _webview_supports_interactive
+    if not _webview_supports_interactive:
+        return False, None
+    try:
+        return True, getattr(browser_bus, name)(*args)
+    except Exception as exc:
+        if _dbus_method_missing(exc):
+            _webview_supports_interactive = False
+            logger.warning(
+                'Interactive (touch) assets not supported by webview '
+                '(version skew?); disabled until it restarts: %s',
+                exc,
+            )
+        else:
+            logger.debug('Transient %s failure: %s', name, exc)
+        return False, None
+
+
+def _set_webview_interactive(enabled: bool) -> None:
+    """Open (``True``) or close the webview's input gate. Closed means
+    every touch, click and key press is dropped, which is what every
+    non-interactive asset gets."""
+    _interactive_call('setInteractive', bool(enabled))
+
+
+def _webview_ms_since_input() -> int | None:
+    """Milliseconds since the page was last touched, ``-1`` when nobody
+    has touched it since it loaded (or was reset), ``None`` when the
+    webview can't tell us."""
+    ok, result = _interactive_call('msSinceInput')
+    if not ok:
+        return None
+    try:
+        return int(result)
+    except (TypeError, ValueError):
+        return None
+
+
+def _interactive_next_wait(since: int, remaining: float) -> float | None:
+    """One poll of ``_wait_interactive`` on a page that isn't due for an
+    idle reset: how long to wait before polling again, or ``None`` when
+    an untouched page's slot is over."""
+    if since >= 0:
+        return INTERACTIVE_POLL_S
+    if remaining <= 0:
+        return None
+    return min(INTERACTIVE_POLL_S, remaining)
+
+
+def _interactive_touched(since: int, was_touched: bool) -> bool:
+    """Whether the page is in use, logging the moment it starts being."""
+    touched = since >= 0
+    if touched and not was_touched:
+        logger.info('Interactive asset in use; holding rotation')
+    return touched
+
+
+def _reset_idle_interactive(idle_timeout_s: int, deadline: float) -> bool:
+    """Reset an interactive page left idle; ``True`` when its slot is
+    already over, so the page should leave now."""
+    logger.info('Interactive asset idle for %ss; resetting', idle_timeout_s)
+    ok, _ = _interactive_call('resetSession')
+    return ok and _seconds_until(deadline) <= 0
+
+
+def _touch_home_target(*, refresh: bool = False) -> str | None:
+    """The asset a touch should jump to right now (touch to start), or
+    ``None``. That is the playlist's ``touch_home`` asset (the database
+    allows only one), provided it is in the active playlist (enabled and
+    inside its schedule), still interactive, playable (the same check the
+    rotation uses) and not already on screen."""
+    if scheduler is None:
+        return None
+    if refresh:
+        # A playback wait can outlive schedule boundaries and DB edits.
+        # Rebuild on a wake tap, not on every poll, so the explicit-jump
+        # path never relies on the playlist snapshot from the slot start.
+        scheduler.update_playlist()
+    for asset in getattr(scheduler, 'assets', None) or []:
+        if not asset.get('touch_home'):
+            continue
+        home = asset.get('asset_id')
+        if not home or getattr(scheduler, 'current_asset_id', None) == home:
+            return None
+        eligible = (
+            'web' in (asset.get('mimetype') or '')
+            and not asset.get('is_processing')
+            and is_interactive(asset.get('metadata'))
+            and _asset_is_displayable(asset)
+        )
+        return str(home) if eligible else None
+    return None
+
+
+def _blocked_tap_count() -> int | None:
+    """Presses the closed input gate has swallowed (monotonic), or
+    ``None`` when the webview can't say. Latched separately from the
+    other interactive slots: a webview that has those but predates this
+    one must keep its interactive pages working."""
+    global _webview_supports_tap_count
+    if not (_webview_supports_interactive and _webview_supports_tap_count):
+        return None
+    try:
+        result = browser_bus.blockedTapCount()
+    except Exception as exc:
+        if _dbus_method_missing(exc):
+            _webview_supports_tap_count = False
+            logger.warning(
+                'Touch to start not supported by webview (version skew?); '
+                'disabled until it restarts: %s',
+                exc,
+            )
+        else:
+            logger.debug('Transient blockedTapCount failure: %s', exc)
+        return None
+    try:
+        return int(result)
+    except (TypeError, ValueError):
+        return None
+
+
+def _wait_or_wake(timeout: float) -> bool:
+    """``skip_event.wait(timeout)`` for a non-interactive asset, that
+    also jumps to the touch home asset when someone touches the screen.
+
+    Returns ``True`` when the wait was cut short (a skip, or a touch that
+    queued the home asset via ``navigate_to_asset``). The touch itself
+    never reaches the page: the closed input gate swallows it, so the
+    first tap only wakes the screen. Without a home asset (or with a
+    webview that can't count taps) this is exactly the plain wait.
+    """
+    skip_event = get_skip_event()
+    home = _touch_home_target()
+    counting = not settings['analytics_opt_out']
+    baseline = _blocked_tap_count() if home or counting else None
+    if home is None or baseline is None:
+        woke = skip_event.wait(timeout=timeout)
+        _count_ignored_taps(baseline)
+        return woke
+    give_up = monotonic() + timeout
+    while True:
+        remaining = give_up - monotonic()
+        if remaining <= 0:
+            return False
+        if skip_event.wait(timeout=min(TOUCH_WAKE_POLL_S, remaining)):
+            _count_ignored_taps(baseline)
+            return True
+        taps = _blocked_tap_count()
+        if taps is not None and taps > baseline:
+            home = _touch_home_target(refresh=True)
+            if home is None:
+                _record_touch_stat(touch_stats.IGNORED_TAPS, taps - baseline)
+                baseline = taps
+                continue
+            baseline = taps
+            logger.info('Screen touched; showing the touch home asset')
+            _record_touch_stat(touch_stats.HOME_WAKES)
+            _skip_home_turn_if_next(home)
+            navigate_to_asset(scheduler, home, from_playlist=True)
+            return True
+
+
+def _count_ignored_taps(baseline: int | None) -> None:
+    """Count, for telemetry, touches the closed input gate swallowed
+    since ``baseline`` without waking anything: someone tried to use a
+    screen that had no interactive page up."""
+    if baseline is None:
+        return
+    taps = _blocked_tap_count()
+    if taps is not None and taps > baseline:
+        _record_touch_stat(touch_stats.IGNORED_TAPS, taps - baseline)
+
+
+def _skip_home_turn_if_next(home: str) -> None:
+    """After a jump to the home asset the playlist resumes where it was;
+    if the home asset was the very next asset anyway, step past its turn
+    so it doesn't play twice in a row."""
+    assets = getattr(scheduler, 'assets', None) or []
+    if not assets:
+        return
+    index = int(getattr(scheduler, 'index', 0)) % len(assets)
+    if assets[index].get('asset_id') == home:
+        scheduler.index = (index + 1) % len(assets)
+
+
+class _TouchSession:
+    """One visitor's use of an interactive page, for telemetry: from
+    the first touch to the last one before the page goes idle or
+    leaves the screen."""
+
+    def __init__(self) -> None:
+        self._first: float | None = None
+        self._last: float | None = None
+
+    def observe(self, since_ms: int) -> None:
+        if since_ms < 0:
+            return
+        last = monotonic() - since_ms / 1000
+        if self._first is None:
+            self._first = last
+        self._last = last
+
+    def end(self) -> None:
+        if self._first is not None and self._last is not None:
+            _record_touch_session(self._last - self._first)
+        self._first = self._last = None
+
+
+def _wait_interactive(deadline: float, idle_timeout_s: int) -> None:
+    """Wait out an interactive webpage's slot in the rotation.
+
+    Untouched, it behaves like any webpage: it leaves at ``deadline``.
+    Once someone touches it, rotation holds for as long as they keep
+    using it. After ``idle_timeout_s`` without a touch the page's session
+    is reset (cookies, cache, Web Storage, back to the asset's URL) and
+    the page carries on as an untouched one until ``deadline`` (or
+    leaves at once if that has passed). A skip still moves on straight
+    away, resetting first if the page was in use.
+    """
+    skip_event = get_skip_event()
+    skip_event.clear()
+    idle_ms = idle_timeout_s * 1000
+    touched = False
+    session = _TouchSession()
+    while True:
+        since = _webview_ms_since_input()
+        if since is None:
+            # The webview can't report input (version skew, or it is
+            # restarting): fall back to the plain timed wait.
+            skip_event.wait(timeout=_seconds_until(deadline))
+            break
+        touched = _interactive_touched(since, touched)
+        if since >= idle_ms:
+            session.end()
+            if _reset_idle_interactive(idle_timeout_s, deadline):
+                return
+            # Reset may fail, or still be completing asynchronously.
+            # Retry at the normal poll cadence and keep skips usable.
+            if skip_event.wait(timeout=INTERACTIVE_POLL_S):
+                break
+            continue
+        session.observe(since)
+        timeout = _interactive_next_wait(since, _seconds_until(deadline))
+        if timeout is None:
+            return
+        if skip_event.wait(timeout=timeout):
+            logger.info('Skip detected, moving to next asset immediately')
+            break
+    session.end()
+    if touched:
+        _interactive_call('resetSession')
+
+
 def view_webpage(
     uri: str,
     reload_interval_s: int = 0,
     nocache: bool = False,
     headers: dict[str, str] | None = None,
     skip_ssl_verify: bool = False,
+    interactive: bool = False,
+    allowed_sites: list[str] | None = None,
 ) -> None:
     """Display a webpage and arm its per-asset auto-refresh timer.
+
+    ``interactive`` (SIRI-2498) opens the webview's input gate once this
+    page is the one loaded; every other page gets the gate closed before
+    it loads, so a touch never lands on a non-interactive asset.
 
     ``reload_interval_s`` mirrors ``Asset.metadata['refresh_interval_s']``:
     0 (the default, and the value used for splash / fallback URLs)
@@ -1931,7 +2356,7 @@ def view_webpage(
     HTTP cache or skipped by the unchanged-URL short-circuit below.
     """
     global current_browser_url, current_browser_headers
-    global current_browser_skip_ssl
+    global current_browser_skip_ssl, current_browser_isolated
 
     headers = headers or {}
 
@@ -1952,6 +2377,8 @@ def view_webpage(
     # (empty {} for header-less assets) so switching away from a
     # header-carrying asset clears the previous asset's headers.
     headers_applied = _apply_request_headers(headers)
+    if not interactive:
+        _set_webview_interactive(False)
     # ``!=`` (value comparison): an ``is not`` identity check would
     # only short-circuit when the asset_loop happens to pass the same
     # str object on consecutive ticks, which a JSON-reconstructed URL
@@ -1959,12 +2386,26 @@ def view_webpage(
     # too — a header-only edit must still refetch so the new headers
     # reach the main document (not just later same-origin XHR), and
     # flipping skip-SSL on the current page must re-load immediately.
-    if (
-        current_browser_url != uri
-        or current_browser_headers != headers
-        or current_browser_skip_ssl != skip_ssl_verify
-    ):
-        if headers_applied:
+    # Whether this asset's page (URL, headers, skip-SSL and profile) is
+    # the one up once this call is done; a deferred load leaves it False.
+    page_staged = (
+        current_browser_url == uri
+        and current_browser_headers == headers
+        and current_browser_skip_ssl == skip_ssl_verify
+        and current_browser_isolated == interactive
+    )
+    if not page_staged:
+        # An interactive page loads in its own off-the-record profile so
+        # a reset can discard everything a visitor left on every site; an
+        # ordinary page in the persistent default profile. A transient
+        # setPageIsolated failure defers the load like a header failure,
+        # so a visitor's data never lands in the wrong profile. A webview
+        # without the slot (latched off) has only the default profile.
+        isolation_applied = headers_applied and (
+            _interactive_call('setPageIsolated', bool(interactive))[0]
+            or not _webview_supports_interactive
+        )
+        if isolation_applied:
             _load_via_webview(
                 lambda: browser_bus.loadPage(uri, skip_ssl_verify),
                 lambda: browser_bus.loadPage(uri),
@@ -1977,8 +2418,11 @@ def view_webpage(
             # dict each tick, but the copy keeps that a non-assumption.
             current_browser_headers = dict(headers)
             current_browser_skip_ssl = skip_ssl_verify
+            current_browser_isolated = interactive
+            page_staged = True
         else:
-            # setRequestHeaders failed transiently, so the webview still
+            # setRequestHeaders (or setPageIsolated) failed transiently,
+            # so the webview still
             # holds the PREVIOUS asset's staged headers. Issuing loadPage
             # now would make the C++ interceptor scope those stale headers
             # to THIS asset's origin — a cross-asset credential leak (e.g.
@@ -1989,9 +2433,24 @@ def view_webpage(
             # single-asset playlist self-heals the same way (the mismatch
             # persists until the send lands).
             logger.debug(
-                'Deferring loadPage until request headers apply '
-                '(transient setRequestHeaders failure)'
+                'Deferring loadPage until request headers and page '
+                'isolation apply (transient D-Bus failure)'
             )
+    if interactive:
+        # Only once this asset's page is the one requested (every reload
+        # key, not just the URL): opening the gate while a deferred load
+        # leaves the previous page up would make that page touchable. The
+        # page's extra allowed sites go first, so the navigation guard is
+        # complete the moment the gate opens; if they don't land, the
+        # gate stays closed rather than open with a stale allow-list, and
+        # the next tick retries.
+        sites_ok = (
+            page_staged
+            and _interactive_call(
+                'setAllowedSites', json.dumps(allowed_sites or [])
+            )[0]
+        )
+        _set_webview_interactive(sites_ok)
     # ``setReloadInterval`` is a new D-Bus method. A viewer running
     # against an older AnthiasViewer (version skew across a fleet
     # rollout, where the viewer container has rotated to a newer image
@@ -2007,15 +2466,11 @@ def view_webpage(
         try:
             browser_bus.setReloadInterval(int(reload_interval_s))
         except Exception as exc:
-            message = str(exc)
             # pydbus surfaces missing-slot errors with the D-Bus error
             # code 'org.freedesktop.DBus.Error.UnknownMethod' in the
             # exception message. Match either the code or the human
             # phrasing so we don't miss it across pydbus versions.
-            method_missing = (
-                'UnknownMethod' in message
-                or 'no such method' in message.lower()
-            )
+            method_missing = _dbus_method_missing(exc)
             if method_missing:
                 _webview_supports_set_reload_interval = False
                 logger.warning(
@@ -2050,6 +2505,8 @@ def view_image(uri: str, skip_ssl_verify: bool = False) -> None:
             backoff_cap=BROWSER_SPAWN_INLINE_BACKOFF_CAP_SECONDS,
             startup_timeout=BROWSER_SPAWN_INLINE_TIMEOUT_SECONDS,
         )
+    # Images (and the blank behind a video) are never interactive.
+    _set_webview_interactive(False)
     # Value comparison (matches view_webpage): an ``is not`` identity
     # check would only short-circuit when the asset_loop happens to
     # pass the same str object on consecutive ticks, which a JSON-
@@ -2098,6 +2555,11 @@ def view_video(uri: str, duration: int, deadline: float) -> None:
     logger.debug('Displaying video %s for %s ', uri, duration)
     media_player = MediaPlayerProxy.get_instance()
 
+    # Close the input gate before playback starts, not only in the
+    # view_image('null') sweep after play(): starting the player can
+    # take a while (an external gst_fbdev_player spawn on Qt 5), and a
+    # previous interactive page must not take touches meanwhile.
+    _set_webview_interactive(False)
     media_player.set_asset(uri, duration)
     media_player.play()
 
@@ -2108,7 +2570,7 @@ def view_video(uri: str, duration: int, deadline: float) -> None:
         logger.info('Playing video for %.1f of %ss', timeout, duration)
         skip_event = get_skip_event()
         skip_event.clear()
-        if skip_event.wait(timeout=timeout):
+        if _wait_or_wake(timeout):
             logger.info('Skip detected during video playback, stopping video')
             media_player.stop()
         else:
@@ -2138,6 +2600,22 @@ def load_settings() -> None:
         timezone.activate(resolve_time_zone())
     except Exception:
         timezone.deactivate()
+
+
+def _catch_up_settings() -> None:
+    """Re-read settings once the command subscription is live.
+
+    ``setup()`` loads settings, then spends seconds starting the webview
+    before ``main()`` subscribes to the viewer channel; a ``reload``
+    published in that window (or while Redis is reconnecting) is dropped
+    by pub/sub, and the viewer kept the old settings until the next
+    change. Re-reading from disk right after subscribing closes the gap:
+    anything saved before is picked up here, anything after arrives as a
+    ``reload``. Runs on the subscriber thread, like ``_handle_reload``.
+    """
+    load_settings()
+    _maybe_reapply_rotation()
+    _maybe_reapply_dark_mode()
 
 
 def _handle_reload() -> None:
@@ -2177,6 +2655,7 @@ def _maybe_reapply_rotation() -> None:
     the screen.
     """
     global _last_applied_rotation, _rotation_bounce_pending
+    global _touch_rotation_restart_pending
     rotation = _rotation_value()
     if rotation == _last_applied_rotation:
         return
@@ -2186,6 +2665,18 @@ def _maybe_reapply_rotation() -> None:
         _last_applied_rotation,
         rotation,
     )
+
+    # Touch is turned with the screen by a libinput calibration matrix
+    # the start script writes into the touchscreen's udev entry, and
+    # libinput only reads it when the device is added. Restart the
+    # viewer so the start script rewrites it for the new angle (the
+    # rotation itself is applied on the way back up). Handed to the
+    # main thread like the linuxfb bounce below.
+    if _touchscreen_attached():
+        _last_applied_rotation = rotation
+        _touch_rotation_restart_pending = True
+        get_skip_event().set()
+        return
 
     # Drop the cached media player on linuxfb only — VLC bakes the
     # transform filter into the instance at construction, so the new
@@ -2621,6 +3112,59 @@ def _wayland_output_watchdog() -> None:
     sys.exit(1)
 
 
+def _touchscreen_attached() -> bool:
+    """True when the start script found a touchscreen (SIRI-2498)."""
+    for entry in glob(TOUCH_UDEV_GLOB):
+        try:
+            with open(entry) as fh:
+                if 'E:ID_INPUT_TOUCHSCREEN=1' in fh.read().splitlines():
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _publish_touchscreen_attached() -> None:
+    """Tell telemetry whether this screen has a touchscreen."""
+    try:
+        touch_stats.set_touchscreen_attached(r, _touchscreen_attached())
+    except Exception as exc:
+        logger.debug('Could not publish touchscreen state: %s', exc)
+
+
+def _record_touch_stat(field: str, amount: int = 1) -> None:
+    """Count a touch event for telemetry, unless it is opted out."""
+    if settings['analytics_opt_out']:
+        return
+    try:
+        touch_stats.record(r, field, amount)
+    except Exception as exc:
+        logger.debug('Could not record touch stat %s: %s', field, exc)
+
+
+def _record_touch_session(seconds: float) -> None:
+    """Count one visitor's use of an interactive page for telemetry."""
+    if settings['analytics_opt_out']:
+        return
+    try:
+        touch_stats.record_session(r, seconds)
+    except Exception as exc:
+        logger.debug('Could not record touch session: %s', exc)
+
+
+def _consume_touch_rotation_restart() -> None:
+    """Main-thread half of the touch-rotation handoff: exit so the
+    container restarts and the start script re-calibrates touch for the
+    new rotation. ``restart: always`` brings the viewer straight back."""
+    if not _touch_rotation_restart_pending:
+        return
+    logger.info(
+        'Rotation changed with a touchscreen attached; restarting the '
+        'viewer so touch turns with the screen.'
+    )
+    sys.exit(0)
+
+
 def _consume_pending_rotation_bounce() -> None:
     """Main-thread half of the linuxfb rotation handoff.
 
@@ -2679,6 +3223,22 @@ def _skip_if_current_asset_inactive() -> None:
     refresh itself happens inside ``get_next_asset`` via the existing
     ``get_db_mtime`` short-circuit, so we don't touch ``scheduler``
     state from the subscriber thread — we only signal.
+
+    Two cases, deliberately not treated the same:
+
+    * The row is **gone**. ``delete_asset_with_file`` unlinks the media
+      alongside the row, so whatever is on screen is already detached
+      from anything the operator can still manage. Always skip.
+
+    * The row still exists but is no longer active — disabled, removed
+      from the playlist, or outside its date / day / time window. The
+      content is still valid, so whether cutting the rotation short is
+      right depends on how the operator curates the playlist. Honour
+      ``settings['skip_deactivated_asset']``: on (default, the #2430
+      behaviour) skips immediately; off lets the asset finish the
+      rotation it already started and simply not come round again,
+      which is what the playlist stays consistent with either way —
+      ``get_next_asset`` rebuilds from the DB on the next tick.
     """
     if scheduler is None:
         return
@@ -2693,12 +3253,30 @@ def _skip_if_current_asset_inactive() -> None:
             current_id,
         )
         return
-    if asset is None or not asset.is_active():
+
+    if asset is None:
         logger.info(
-            'Current asset %s is no longer active; signalling skip',
-            current_id,
+            'Current asset %s was deleted; signalling skip', current_id
         )
         get_skip_event().set()
+        return
+
+    if asset.is_active():
+        return
+
+    if not settings['skip_deactivated_asset']:
+        logger.info(
+            'Current asset %s left the playlist; letting it finish its '
+            'rotation (skip_deactivated_asset is off)',
+            current_id,
+        )
+        return
+
+    logger.info(
+        'Current asset %s is no longer active; signalling skip',
+        current_id,
+    )
+    get_skip_event().set()
 
 
 def _asset_is_displayable(asset: dict[str, Any]) -> bool:
@@ -2725,7 +3303,50 @@ def _asset_is_displayable(asset: dict[str, Any]) -> bool:
     # Default to True so a row written before this field existed
     # (or by an older serializer that doesn't set it) doesn't get
     # silently skipped.
-    return bool(asset.get('is_reachable', True))
+    if bool(asset.get('is_reachable', True)):
+        return True
+    # An "unreachable" verdict is only evidence for as long as
+    # something is still producing verdicts. Both refresh paths are
+    # celery tasks -- the beat sweep and the recheck we ask for below
+    # -- so a celery container that is down or crash-looping freezes
+    # this field at False, and the asset is skipped for the rest of
+    # the device's uptime even once the network is long back. The
+    # device looks healthy throughout: the web UI still answers, and
+    # the only trace is a single line in the viewer log. Reported from
+    # the field, reproduced on the testbed (GH #3424).
+    #
+    # So fail open once the verdict goes stale, which is the same
+    # choice the default above already makes when there is no verdict
+    # at all. A page that fails to load is on the screen where someone
+    # can see it; a page that never appears is not.
+    return _reachability_verdict_is_stale(asset)
+
+
+def _reachability_verdict_is_stale(asset: dict[str, Any]) -> bool:
+    """True if nothing has re-probed this asset in a long time.
+
+    ``last_reachability_check`` is written by the same celery tasks
+    that write ``is_reachable``, so its age is a direct measure of
+    whether those tasks are still running. A row that has never been
+    probed carries no timestamp and counts as stale: there is no
+    verdict to trust in that case either.
+    """
+    checked_at = asset.get('last_reachability_check')
+    if checked_at is None:
+        return True
+    try:
+        age = (timezone.now() - checked_at).total_seconds()
+    except TypeError:
+        # A hand-crafted row could hold a naive datetime, which can't
+        # be subtracted from an aware one. Treat an unusable timestamp
+        # as no timestamp rather than letting it take the screen down.
+        logger.warning(
+            'Unusable last_reachability_check on asset %s; '
+            'treating its reachability verdict as stale',
+            asset.get('asset_id'),
+        )
+        return True
+    return bool(age > REACHABILITY_STALE_AFTER_S)
 
 
 def _asset_is_local_file(asset: dict[str, Any]) -> bool:
@@ -2797,6 +3418,7 @@ def asset_loop(scheduler: Any) -> None:
     # invocation below will see browser.is_alive()==False and
     # respawn via load_browser() with the updated rotation env.
     _consume_pending_rotation_bounce()
+    _consume_touch_rotation_restart()
 
     # Issue #2856 — and retry the Wayland rotation if the boot-time
     # attempt in load_browser() raced cage's wayland-socket setup.
@@ -2808,6 +3430,26 @@ def asset_loop(scheduler: Any) -> None:
     # it re-enumerates the display. Cheap no-op on healthy/non-Wayland
     # boards. See _wayland_output_watchdog().
     _wayland_output_watchdog()
+
+    # The WiFi setup portal outranks the playlist. A device showing
+    # this screen has no network, so whatever it would otherwise play
+    # is either a local file nobody can change or a URL that will not
+    # load -- and the passphrase for the setup access point exists
+    # nowhere else a user can reach. Checked here rather than handled
+    # as a viewer command because the trigger is on the host, outside
+    # any container that can publish to Redis.
+    if _wifi_setup_active:
+        _show_wifi_setup_screen()
+        sleep(EMPTY_PL_DELAY)
+        return
+
+    # The portal has just come down, which on the path this exists for
+    # means someone picked a network on their phone and the device
+    # joined it. Show them where it landed. See
+    # ``_wifi_setup_splash_pending``.
+    if _wifi_setup_splash_pending:
+        _show_post_wifi_setup_splash()
+        return
 
     asset = scheduler.get_next_asset()
 
@@ -2844,6 +3486,7 @@ def asset_loop(scheduler: Any) -> None:
         # thing blocking rotation, so let the next failure speak up again.
         _unavailable_asset_logged = None
         name, mime, uri = asset['name'], asset['mimetype'], asset['uri']
+        interactive = False
         # Both waits below feed this into ``threading.Event.wait``,
         # where an out-of-range timeout raises OverflowError and
         # crash-loops the whole viewer (Sentry ANTHIAS-3E). The API
@@ -2887,12 +3530,18 @@ def asset_loop(scheduler: Any) -> None:
             # could hold junk, and the C++ interceptor trusts what it's
             # handed, so this is the last gate before the wire.
             headers = normalize_asset_headers(metadata.get('headers'))
+            interactive = is_interactive(metadata)
+            allowed_sites = normalize_allowed_sites(
+                metadata.get('allowed_sites')
+            )
             view_webpage(
                 uri,
                 reload_interval_s=interval,
                 nocache=bool(asset.get('nocache')),
                 headers=headers,
                 skip_ssl_verify=skip_ssl,
+                interactive=interactive,
+                allowed_sites=allowed_sites,
             )
         elif 'video' in mime or 'streaming' in mime:
             # ``'video' or 'streaming' in mime`` parses as ``'video'
@@ -2903,12 +3552,19 @@ def asset_loop(scheduler: Any) -> None:
         else:
             logger.error('Unknown MimeType %s', mime)
 
-        if 'image' in mime or 'web' in mime:
+        if interactive:
+            _wait_interactive(
+                deadline,
+                clamp_idle_timeout(
+                    (asset.get('metadata') or {}).get('idle_timeout_s')
+                ),
+            )
+        elif 'image' in mime or 'web' in mime:
             timeout = _seconds_until(deadline)
             logger.info('Sleeping for %.1f of %ss', timeout, duration)
             skip_event = get_skip_event()
             skip_event.clear()
-            if skip_event.wait(timeout=timeout):
+            if _wait_or_wake(timeout):
                 # Skip was triggered, continue immediately to next iteration
                 logger.info('Skip detected, moving to next asset immediately')
             else:
@@ -2984,14 +3640,28 @@ def setup() -> None:
         if not _is_webview_gone_error(exc):
             raise
         logger.warning(
-            'AnthiasViewer died between handshake and bus.get; '
+            'AnthiasViewer died between handshake and bus.get (%s); '
             'respawning and retrying once: %s',
+            _describe_dead_webview(),
             exc,
         )
         if browser is not None:
             _terminate_webview(browser)
         load_browser()
-        browser_bus = bus.get('anthias.viewer', '/Anthias')
+        try:
+            browser_bus = bus.get('anthias.viewer', '/Anthias')
+        except Exception as retry_exc:
+            # The retry budget is spent and the GError is about to
+            # escape main(). It names only the D-Bus symptom, so leave
+            # the respawned webview's own account of how it died next
+            # to it — otherwise the container restarts with no record
+            # of the cause (Sentry ANTHIAS-3).
+            if _is_webview_gone_error(retry_exc):
+                logger.warning(
+                    'Respawned AnthiasViewer also died before bus.get (%s)',
+                    _describe_dead_webview(),
+                )
+            raise
     # MPVMediaPlayer calls AnthiasViewer's playVideo / stopVideo
     # slots via this same proxy now that video lives in-process
     # (issue #2904). Inject after load_browser so the proxy is
@@ -3132,6 +3802,296 @@ def _publish_smart_loop() -> None:
     t.start()
 
 
+def _show_wifi_setup_screen() -> None:
+    """Put the WiFi setup page on the display.
+
+    ``view_webpage`` short-circuits on an unchanged URL, so calling
+    this on every tick of the setup loop costs nothing after the first
+    one -- which is what lets asset_loop stay a plain top-of-tick
+    check with no state of its own to get out of step.
+    """
+    global _wifi_setup_logged
+
+    if not _wifi_setup_logged:
+        logger.info(
+            'WiFi setup portal is up; showing the setup screen until it '
+            'comes down.'
+        )
+        _wifi_setup_logged = True
+
+    view_webpage(HOTSPOT_PAGE_URL)
+
+
+def _show_post_wifi_setup_splash() -> None:
+    """Consume one replay and coalesce portal cycles while it is visible."""
+    global _wifi_setup_splash_pending, _wifi_setup_splash_showing
+
+    with _wifi_setup_splash_lock:
+        _wifi_setup_splash_showing = True
+        _wifi_setup_splash_pending = False
+    try:
+        get_skip_event().clear()
+        if loop_is_stopped or _wifi_setup_active:
+            return
+        _hold_post_wifi_setup_splash()
+    finally:
+        with _wifi_setup_splash_lock:
+            _wifi_setup_splash_showing = False
+
+
+def _wait_post_wifi_setup_splash(seconds: float) -> bool:
+    """Wait for the splash, yielding promptly to playback commands or setup."""
+    deadline = monotonic() + seconds
+    while True:
+        if loop_is_stopped or _wifi_setup_active:
+            return False
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return True
+        if get_skip_event().wait(
+            timeout=min(remaining, POST_WIFI_SETUP_ADDRESS_POLL_S)
+        ):
+            return False
+
+
+def _hold_post_wifi_setup_splash() -> None:
+    """Replay the boot splash once, after a setup portal has ended.
+
+    The portal going down is not the device being online: it still
+    has to join the chosen network and get a lease, and a fixed
+    ``SPLASH_DELAY`` started here spent most of itself on "Detecting
+    network" (GH #3411). So the page goes up at once, is held until an
+    address the user can reach the device on appears, and the full
+    ``SPLASH_DELAY`` starts from there. The wait is capped at
+    ``POST_WIFI_SETUP_ADDRESS_TIMEOUT_S``, and ends early if the portal
+    comes back up -- which is what a failed join looks like -- so the
+    setup screen is never held off by it.
+    """
+    if not settings['show_splash']:
+        return
+
+    logger.info(
+        "WiFi setup finished; showing the splash page so the device's "
+        'address is visible.'
+    )
+    view_webpage(SPLASH_PAGE_URL)
+    shown_at = monotonic()
+
+    while not _post_wifi_setup_addresses():
+        if _wifi_setup_active:
+            logger.info(
+                'WiFi setup portal is back up before the device got an '
+                'address; returning to the setup screen.'
+            )
+            return
+        if monotonic() - shown_at >= POST_WIFI_SETUP_ADDRESS_TIMEOUT_S:
+            logger.warning(
+                'No address %ss after WiFi setup finished; leaving the '
+                'splash page.',
+                POST_WIFI_SETUP_ADDRESS_TIMEOUT_S,
+            )
+            return
+        if not _wait_post_wifi_setup_splash(POST_WIFI_SETUP_ADDRESS_POLL_S):
+            return
+
+    # The page stops polling for addresses on its own after a while.
+    # An address that turned up near or after that point would never be
+    # painted, so load the page again; nocache is what gets it past
+    # view_webpage's unchanged-URL short-circuit.
+    if (
+        monotonic() - shown_at
+        >= SPLASH_PAGE_IP_POLL_WINDOW_S - 2 * POST_WIFI_SETUP_ADDRESS_POLL_S
+    ):
+        view_webpage(SPLASH_PAGE_URL, nocache=True)
+
+    logger.info(
+        'Device has an address after WiFi setup; showing it for %ss.',
+        SPLASH_DELAY,
+    )
+    _wait_post_wifi_setup_splash(SPLASH_DELAY)
+    # No explicit repaint here: returning hands the display straight to
+    # the next asset_loop tick, which paints the playlist or standby as
+    # it finds them. main()'s trailing view_image() exists because it is
+    # covering the gap before the loop starts; there is no such gap here.
+
+
+def _post_wifi_setup_addresses() -> list[str]:
+    """Addresses the device can be reached on, as the splash shows them.
+
+    Asks the endpoint the splash page itself polls rather than reading
+    interfaces from here: it is what decides which addresses the page
+    will paint, it already drops link-local ones and anything that is
+    not on a wired or wireless interface, and this container cannot see
+    the host's interfaces on balena anyway. What it cannot know once
+    the portal is gone is the portal's own address, still lingering in
+    a lagging cache, so that is dropped here; loopback and unspecified
+    addresses are dropped for the same reason -- nobody can reach the
+    device on them.
+
+    Empty on any failure: the caller keeps waiting, bounded by its cap.
+    """
+    try:
+        response = requests.get(NETWORK_IP_ADDRESSES_URL, timeout=5)
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.exceptions.RequestException, ValueError):
+        return []
+
+    urls = payload.get('ip_addresses') if isinstance(payload, dict) else None
+    if not isinstance(urls, list):
+        return []
+
+    reachable = []
+    for url in urls:
+        if not isinstance(url, str):
+            continue
+        host = urlparse(url).hostname
+        try:
+            address = ipaddress.ip_address(host or '')
+        except ValueError:
+            continue
+        if (
+            address.is_loopback
+            or address.is_link_local
+            or address.is_unspecified
+            or host == _wifi_setup_portal_gateway
+        ):
+            continue
+        reachable.append(url)
+    return reachable
+
+
+def _poll_wifi_setup_once() -> None:
+    """One tick of the wifi-setup reporter. Never raises."""
+    global _wifi_setup_active, _wifi_setup_logged
+    global _wifi_setup_splash_pending
+
+    answered = True
+
+    try:
+        response = requests.get(WIFI_SETUP_STATUS_URL, timeout=5)
+        response.raise_for_status()
+        payload = response.json()
+        # Not `payload.get(...)` directly: a 200 carrying a list or a
+        # bare string parses fine and then raises AttributeError on
+        # .get, which escapes this handler and leaves the previous
+        # value in place — stranding the display on a setup screen,
+        # the one outcome this function exists to prevent.
+        active = isinstance(payload, dict) and bool(payload.get('active'))
+        if active:
+            _remember_portal_gateway(payload)
+    except (requests.exceptions.RequestException, ValueError):
+        # A server that is restarting, or a body that isn't JSON,
+        # must not strand the display on a setup screen for a portal
+        # that is long gone. Treating an unanswered question as "no
+        # portal" fails towards playing content, which is the job.
+        active = False
+        answered = False
+
+    if _wifi_setup_active and not active:
+        logger.info('WiFi setup portal is down; resuming normal playback.')
+        _wifi_setup_logged = False
+        # Only on an answer. An unreachable server drops the setup
+        # screen (above, deliberately) but says nothing about a portal
+        # having finished — and the splash it would queue is served by
+        # the very server that just failed to answer, so a restart
+        # would trade the setup screen for a blank page.
+        if answered:
+            with _wifi_setup_splash_lock:
+                if not _wifi_setup_splash_showing:
+                    _wifi_setup_splash_pending = True
+
+    _wifi_setup_active = active
+
+
+def _remember_portal_gateway(payload: dict[str, Any]) -> None:
+    """Keep the live portal's address for after it has gone.
+
+    See ``_wifi_setup_portal_gateway``. A server too old to report it
+    leaves the last known value alone.
+    """
+    global _wifi_setup_portal_gateway
+
+    gateway = payload.get('gateway')
+    if isinstance(gateway, str) and gateway:
+        _wifi_setup_portal_gateway = gateway
+
+
+def _wifi_setup_poll_interval(since_start: float) -> float:
+    """Seconds until the reporter next asks whether the portal is up.
+
+    Quick for the first few minutes after the viewer starts, which is
+    when a first boot with no network raises the portal and somebody is
+    waiting at the screen for the passphrase; the idle pace after that.
+    See ``WIFI_SETUP_BOOT_POLL_INTERVAL_S``.
+    """
+    if since_start < WIFI_SETUP_BOOT_POLL_WINDOW_S:
+        return WIFI_SETUP_BOOT_POLL_INTERVAL_S
+    return WIFI_SETUP_POLL_INTERVAL_S
+
+
+def _hold_boot_splash() -> None:
+    """Show the boot splash for ``SPLASH_DELAY``, unless setup is needed.
+
+    The boot splash used to be a plain ``sleep(SPLASH_DELAY)``, and
+    asset_loop -- the only thing that puts the WiFi setup screen up --
+    does not run until it is over. On a first boot with no network the
+    portal is typically up well inside that minute, so the person who
+    just plugged the screen in watched "Detecting network" with the
+    passphrase they needed already generated and nowhere to be seen.
+    Every viewer restart during first boot paid it again.
+
+    The splash has nothing to offer such a device anyway: with no
+    network it has no address to show. So hand over as soon as the
+    portal is up; the reporter thread sets the flag this reads.
+    """
+    deadline = monotonic() + SPLASH_DELAY
+    while not _wifi_setup_active:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            return
+        sleep(min(remaining, BOOT_SPLASH_WIFI_CHECK_S))
+    logger.info(
+        'WiFi setup portal came up during the boot splash; cutting the '
+        'splash short to show the setup screen.'
+    )
+
+
+def _wifi_setup_watch_loop() -> None:
+    """Background reporter -- track whether the WiFi setup portal is up.
+
+    The portal is Screenly-Labs/wifi-connect running in its own
+    host-networked container (see the compose templates). Nothing about
+    it is visible from in here: it has no API this process could call,
+    it writes its QR to a volume whose contents say nothing about
+    whether the access point is currently broadcasting, and the address
+    that does say so is on a host interface this container cannot see.
+    anthias-server can answer the question -- it already resolves the
+    host's addresses for the splash page -- so this asks it.
+
+    Polled rather than pushed because both ends of a push would have to
+    be invented: wifi-connect has no hook to fire and the host has no
+    Anthias process in the path on balena.
+    """
+    import threading
+
+    started_at = monotonic()
+
+    def tick() -> None:
+        while True:
+            try:
+                _poll_wifi_setup_once()
+            except Exception:
+                # A reporter must never take the viewer down.
+                logger.warning(
+                    'Could not read WiFi setup status', exc_info=True
+                )
+            sleep(_wifi_setup_poll_interval(monotonic() - started_at))
+
+    t = threading.Thread(target=tick, name='wifi-setup-reporter', daemon=True)
+    t.start()
+
+
 def _publish_cec_availability() -> None:
     """Tell anthias-server whether this device has a CEC adapter.
 
@@ -3161,15 +4121,21 @@ def main() -> None:
 
     setup()
 
-    subscriber = ViewerSubscriber(r, commands)
+    subscriber = ViewerSubscriber(
+        r, commands, on_subscribed=_catch_up_settings
+    )
     subscriber.daemon = True
     subscriber.start()
 
     _publish_cec_availability()
 
+    _publish_touchscreen_attached()
+
     _publish_display_resolution_loop()
 
     _publish_smart_loop()
+
+    _wifi_setup_watch_loop()
 
     # This will prevent white screen from happening before showing the
     # splash screen with IP addresses.
@@ -3186,12 +4152,14 @@ def main() -> None:
 
     if settings['show_splash']:
         view_webpage(SPLASH_PAGE_URL)
-        sleep(SPLASH_DELAY)
+        _hold_boot_splash()
 
     # We don't want to show splash page if there are active assets but all of
-    # them are not available.
-    view_image(STANDBY_SCREEN)
-
-    sleep(0.5)
+    # them are not available. Not when the setup portal is up, though:
+    # asset_loop's first tick paints the setup screen, and a standby
+    # frame in between is only a flash of the wrong thing.
+    if not _wifi_setup_active:
+        view_image(STANDBY_SCREEN)
+        sleep(0.5)
 
     start_loop()

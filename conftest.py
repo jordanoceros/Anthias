@@ -195,9 +195,41 @@ def _make_fake_redis() -> MagicMock:
                 store.pop(keys[0], None)
                 return 1
             return 0
+        if "'ZREMRANGEBYSCORE'" in script and "'ZADD'" in script:
+            # The publish slot semaphore (controller.tasks): drop
+            # expired slots, then take one if fewer than the cap.
+            key = args[0]
+            now, cap, ttl, holder = args[1:5]
+            zset = store.setdefault(key, {})
+            for member in [m for m, s in zset.items() if s <= int(now)]:
+                zset.pop(member)
+            if len(zset) >= int(cap):
+                return 0
+            zset[holder] = int(now) + int(ttl)
+            return 1
         return None
 
     fake.eval.side_effect = _eval
+
+    def _zadd(key: str, mapping: dict[Any, float]) -> int:
+        zset = store.setdefault(key, {})
+        added = sum(1 for m in mapping if m not in zset)
+        zset.update(mapping)
+        return added
+
+    def _zrem(key: str, *members: Any) -> int:
+        zset = store.get(key) or {}
+        return sum(1 for m in members if zset.pop(m, None) is not None)
+
+    def _zrange(key: str, start: int, end: int) -> list[Any]:
+        zset = store.get(key) or {}
+        ordered = sorted(zset, key=lambda m: zset[m])
+        return ordered[start : None if end == -1 else end + 1]
+
+    fake.zadd.side_effect = _zadd
+    fake.zrem.side_effect = _zrem
+    fake.zcard.side_effect = lambda key: len(store.get(key) or {})
+    fake.zrange.side_effect = _zrange
 
     def _rpush(key: str, *values: Any) -> int:
         bucket = store.setdefault(key, [])
@@ -242,7 +274,14 @@ _SESSION_FAKE_REDIS = _make_fake_redis()
 def _patch_connect_to_redis() -> None:
     import anthias_common.utils as _lib_utils
 
-    _lib_utils.connect_to_redis = lambda: _SESSION_FAKE_REDIS
+    # Swallows the connection overrides a caller may pass (see
+    # ``lib.system_logs._reply_connection``, which widens the socket
+    # for its blocking pop). The fake has no sockets to tune, but the
+    # stub still has to accept the call rather than TypeError on it.
+    def _fake_connect(**_overrides: Any) -> Any:
+        return _SESSION_FAKE_REDIS
+
+    _lib_utils.connect_to_redis = _fake_connect
 
 
 if _APP_AVAILABLE:
@@ -434,3 +473,31 @@ def _isolated_settings_conf(tmp_path: Any) -> Any:
         # in-memory state is restored for any later test.
         settings.conf_file = original_conf_file
         settings.load()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tls_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """Keep the node / web certificates out of the developer's $HOME.
+
+    Rendering Settings generates the node certificate on first use, and
+    ``lib.web_certificate`` keeps its files next to it. Point both at a
+    per-test directory, along with Caddy's run directory, so no test
+    ever writes to ``~/.anthias/ssl`` or talks to a real Caddy.
+    """
+    if not _APP_AVAILABLE:
+        return
+    root = tmp_path_factory.mktemp('tls')
+    monkeypatch.setattr(
+        'anthias_server.lib.node_identity.node_dir',
+        lambda: root / 'ssl' / 'node',
+    )
+    monkeypatch.setattr(
+        'anthias_server.lib.caddy.RUN_DIR', root / 'run-anthias-caddy'
+    )
+    # A controller's CA (multi-screen), created on first use.
+    monkeypatch.setattr(
+        'anthias_server.controller.ca.ca_dir',
+        lambda: root / 'ssl' / 'controller',
+    )

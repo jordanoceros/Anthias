@@ -75,19 +75,27 @@ The dashboard runs on the device itself, on your network. There is no app to ins
 - **Remote restart and shutdown**, which matters once your screens are scattered around a building.
 - **Screen rotation** for portrait installs, and a **display schedule** that switches the screen off outside opening hours. See the [display schedule documentation](/docs/display-schedule/).
 
-If the screen is somewhere public, turn on username and password protection, and encrypt the dashboard over HTTPS with a self-signed certificate, a free auto-renewing one for your own domain, or your own certificate.
+{{< screenshot name="home"
+    alt="The Anthias dashboard: the schedule overview listing each asset with its schedule window, duration and an Enabled toggle"
+    caption="The dashboard, served by the screen itself." >}}
+
+The dashboard is served over HTTPS from the first boot, using the screen's own self-signed certificate. You can swap in your own certificate from Settings, or a free auto-renewing one for your own domain. If the screen is somewhere public, turn on username and password protection too; until you do, every page carries a warning.
 
 ## Bringing content with you
 
 Moving from another platform does not mean rebuilding your library. Anthias has a built-in import wizard for **Yodeck, ScreenCloud, piSignage and Xibo**: paste an API token, review what it finds, and import. See the [import documentation](/docs/import-content/), or the [Yodeck comparison](/yodeck-alternative/) if that is where you are coming from.
 
-A single backup file holds your settings and asset list, so you can restore it later or move it onto a brand-new device rather than setting one up from scratch.
+A single backup file holds your settings and assets, so you can restore it later or move it onto a brand-new device rather than setting one up from scratch.
 
 ## More than one screen
 
-Anthias manages content per device, each with its own dashboard. Several screens means several Pis, and there is no single dashboard where you change tomorrow's playlist for all of them at once.
+Several screens means several Pis, but you can manage them from one. With [multi-screen management](/docs/multi-screen/), one device is the controller: you change tomorrow's playlist there and publish it to every screen on your network, and the controller shows which screens are online and healthy. For the controller, use a Raspberry Pi 4 with at least 2 GB of RAM, a Pi 5 or a PC; the screens can be any supported board.
 
-Two things make a small estate practical: a fleet can be deployed and updated over the air through [Balena](/docs/balena-fleet-deployment/), and the backup file lets you clone a configured device onto the next one. For a shop, a building or a floor that works well. For a large multi-site estate managed centrally, it is the wrong tool.
+A fleet can also be deployed and updated over the air through [Balena](/docs/balena/), and the backup file lets you clone a configured device onto the next one. For a shop, a building or a floor that works well. Every managed screen shows the same playlist, though, and the controller has to be on the same network. For different content per screen or a large multi-site estate managed centrally, it is the wrong tool.
+
+{{< screenshot name="screens"
+    alt="A controller's Screens page: a screen waiting for approval, and the managed screens with their status, health and last publish"
+    caption="One controller, every screen's status on one page." >}}
 
 ## Automating it
 
@@ -97,6 +105,7 @@ The [REST API](/api/) covers uploads, playlist changes and the scheduling fields
 
 - [Raspberry Pi advertising display](/raspberry-pi-advertising-display/) for promotions, offers and video ads in a shop or venue.
 - [Raspberry Pi info screen](/raspberry-pi-info-screen/) for dashboards, calendars and notice boards.
+- [Raspberry Pi touchscreen kiosk](/raspberry-pi-touchscreen-kiosk/) for wayfinding maps, directories and menus people can touch.
 - [Free digital signage software](/free-digital-signage-software/) for what free does and does not include.
 - [The full feature list](/features/), or the [FAQ](/faq/).
 
@@ -124,7 +133,7 @@ Yes. Add the page as an asset and set an auto-refresh interval, so a dashboard, 
 
 ### How do I set up a second screen?
 
-Install Anthias on another device. To avoid repeating the configuration, download the backup file from the first one and restore it onto the new device, then adjust the playlist.
+Install Anthias on another device. To avoid repeating the configuration, download the backup file from the first one and restore it onto the new device, then adjust the playlist. If both screens should show the same playlist, make the first one a [multi-screen](/docs/multi-screen/) controller and join the new one to it instead.
 
 ### Can I run it in portrait?
 

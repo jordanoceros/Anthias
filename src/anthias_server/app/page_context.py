@@ -29,6 +29,7 @@ from anthias_common.utils import (
     connect_to_redis,
     get_node_mac_address,
     is_balena_app,
+    memory_cache_mib,
 )
 from anthias_server.lib import diagnostics, display_power
 from anthias_server.lib.github import is_up_to_date
@@ -323,11 +324,44 @@ def navbar() -> dict[str, Any]:
     """Shared by every page; merged into context by helpers.template()."""
     return {
         'is_balena': is_balena_app(),
+        'controller_mode': bool(settings['controller_mode']),
         'up_to_date': is_up_to_date(),
         'player_name': settings['player_name'],
         'power_warning': _power_warning(),
         'storage_warning': _storage_warning(),
+        'managed_by': _managed_by(),
+        'auth_off': not settings['auth_backend'],
+        'pending_joins': _pending_joins(),
     }
+
+
+def _pending_joins() -> int:
+    """Join requests waiting for approval, for the Screens tab badge."""
+    if not settings['controller_mode']:
+        return 0
+    from django.utils import timezone
+
+    from anthias_server.controller.models import JoinRequest
+
+    try:
+        return JoinRequest.objects.filter(
+            expires_at__gte=timezone.now()
+        ).count()
+    except Exception:
+        logger.exception('Could not count join requests')
+        return 0
+
+
+def _managed_by() -> str | None:
+    """Name of the controller managing this screen, for the banner."""
+    from anthias_server.lib import management
+
+    try:
+        controller = management.current_controller()
+    except Exception:
+        logger.exception('Could not read the management state')
+        return None
+    return controller.name if controller else None
 
 
 def _resolved_resolution() -> dict[str, Any]:
@@ -367,15 +401,14 @@ def system_info() -> dict[str, Any]:
     anthias_version_head = diagnostics.get_anthias_version_head()
     anthias_version_meta = diagnostics.get_anthias_version_meta()
 
-    # Pie-friendly breakdown — three slices that sum to total. psutil's
-    # `used` already excludes buffers/cache on Linux (matches `free -m`),
+    # Pie-friendly breakdown — three slices that sum to total.
     # `available` is what new processes can claim before swapping.
-    # Cache estimate = total − used − free; clamped to ≥0 so kernels
-    # that report differently still produce sane geometry.
+    # The cache slice is shared with /api/v2/info via memory_cache_mib
+    # so the two surfaces report the same quantity.
     mem_total = virtual_memory.total >> 20
     mem_used = virtual_memory.used >> 20
     mem_free = virtual_memory.free >> 20
-    mem_cache = max(0, mem_total - mem_used - mem_free)
+    mem_cache = memory_cache_mib(virtual_memory)
 
     def _pct(n: int, total: int) -> float:
         return round((n / total) * 100, 1) if total else 0.0
@@ -595,10 +628,12 @@ def device_settings() -> dict[str, Any]:
         'show_splash': settings['show_splash'],
         'default_assets': settings['default_assets'],
         'shuffle_playlist': settings['shuffle_playlist'],
+        'skip_deactivated_asset': settings['skip_deactivated_asset'],
         'use_24_hour_clock': settings['use_24_hour_clock'],
         'debug_logging': settings['debug_logging'],
         'prefer_dark_mode': settings['prefer_dark_mode'],
         'verify_ssl': settings['verify_ssl'],
+        'controller_mode': settings['controller_mode'],
         # Clamp on the read side so a stale conf value (e.g. an
         # old 45 from a hand-edit) doesn't leave the dropdown with no
         # ``selected`` option — the template's {% if screen_rotation
@@ -665,7 +700,12 @@ def assets() -> dict[str, Any]:
             inactive.append(asset)
     active.sort(key=lambda a: a.play_order)
     inactive.sort(key=lambda a: a.play_order)
-    from anthias_server.app.models import REFRESH_INTERVAL_S_MAX
+    from anthias_server.app.models import (
+        IDLE_TIMEOUT_S_DEFAULT,
+        IDLE_TIMEOUT_S_MAX,
+        IDLE_TIMEOUT_S_MIN,
+        REFRESH_INTERVAL_S_MAX,
+    )
 
     return {
         'active_assets': active,
@@ -674,6 +714,9 @@ def assets() -> dict[str, Any]:
         # same constant the v2 serializer / form handler use, so the
         # client-side and server-side caps can't drift.
         'refresh_interval_s_max': REFRESH_INTERVAL_S_MAX,
+        'idle_timeout_s_min': IDLE_TIMEOUT_S_MIN,
+        'idle_timeout_s_max': IDLE_TIMEOUT_S_MAX,
+        'idle_timeout_s_default': IDLE_TIMEOUT_S_DEFAULT,
     }
 
 

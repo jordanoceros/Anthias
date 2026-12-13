@@ -16,15 +16,58 @@ app_name = 'anthias_app'
 # directions.
 urlpatterns = [
     path('splash-page/', views.splash_page, name='splash_page'),
+    path('hotspot/', views.hotspot, name='hotspot'),
     path('login/', views.login, name='login'),
+    path('managed/', views.managed, name='managed'),
+    path('managed/leave/', views.managed_leave, name='managed_leave'),
     path('', views.home, name='home'),
     path('system-info/', views.system_info, name='system_info'),
     path('integrations/', views.integrations, name='integrations'),
     path('settings/', views.settings_view, name='settings'),
     path('settings/save/', views.settings_save, name='settings_save'),
+    path(
+        'settings/api-tokens/',
+        views.settings_api_tokens_create,
+        name='settings_api_tokens_create',
+    ),
+    path(
+        'settings/api-tokens/<int:token_id>/revoke/',
+        views.settings_api_tokens_revoke,
+        name='settings_api_tokens_revoke',
+    ),
+    path(
+        'settings/management/',
+        views.settings_management_section,
+        name='settings_management_section',
+    ),
+    path(
+        'settings/management/join/',
+        views.settings_management_join,
+        name='settings_management_join',
+    ),
+    path(
+        'settings/management/controller/',
+        views.settings_management_controller,
+        name='settings_management_controller',
+    ),
+    path(
+        'settings/management/leave/',
+        views.settings_management_leave,
+        name='settings_management_leave',
+    ),
     path('settings/backup/', views.settings_backup, name='settings_backup'),
     path('settings/recover/', views.settings_recover, name='settings_recover'),
     path('settings/reboot/', views.settings_reboot, name='settings_reboot'),
+    path(
+        'settings/certificate/upload/',
+        views.settings_certificate_upload,
+        name='settings_certificate_upload',
+    ),
+    path(
+        'settings/certificate/revert/',
+        views.settings_certificate_revert,
+        name='settings_certificate_revert',
+    ),
     path(
         'settings/shutdown/',
         views.settings_shutdown,

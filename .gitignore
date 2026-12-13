@@ -49,6 +49,7 @@ docker/Dockerfile.websocket
 docker/Dockerfile.redis
 docker/Dockerfile.viewer
 docker/Dockerfile.test
+docker/Dockerfile.caddy
 docker-compose.yml
 docker-compose.override.yml
 
@@ -99,3 +100,9 @@ website/.hugo_build.lock
 
 # mypy
 .mypy_cache/
+
+# QA overlay tarballs built by bin/ scripts for testbed runs
+wc-overlay.tgz
+
+# Rust build output (rust/anthias_native).
+rust/target/

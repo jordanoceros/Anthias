@@ -100,6 +100,7 @@
         {% include "_settings_toggle.html" with name="show_splash" label="Show splash screen" hint="Display the device's IP address on screen at boot." checked=show_splash %}
         {% include "_settings_toggle.html" with name="default_assets" label="Include default sample assets" hint="Auto-add the bundled sample assets to a fresh playlist." checked=default_assets %}
         {% include "_settings_toggle.html" with name="shuffle_playlist" label="Shuffle playlist" hint="Randomise the play order on every loop." checked=shuffle_playlist %}
+        {% include "_settings_toggle.html" with name="skip_deactivated_asset" label="Skip asset when it leaves the playlist" hint="Take an asset off the screen the moment it is disabled or its schedule ends, instead of letting it finish the rotation it already started. Deleted assets always come off immediately." checked=skip_deactivated_asset %}
         {% include "_settings_toggle.html" with name="prefer_dark_mode" label="Prefer dark mode" hint="Ask web page assets to render in dark mode where they support it." checked=prefer_dark_mode %}
         {% include "_settings_toggle.html" with name="use_24_hour_clock" label="Use 24-hour clock" hint="Display times in 24-hour format across the UI." checked=use_24_hour_clock %}
         {% include "_settings_toggle.html" with name="debug_logging" label="Debug logging" hint="Verbose viewer logs. Leave off unless you're chasing a problem." checked=debug_logging %}
@@ -108,11 +109,11 @@
     </section>
 
     {# ===== Authentication ===== #}
-    <section class="settings-section">
+    <section class="settings-section" id="authentication">
       <header>
         <div>
           <h2>Authentication</h2>
-          <p class="settings-section__lede">Restrict access to this management UI. Leave disabled on a trusted LAN.</p>
+          <p class="settings-section__lede">Require a username and password for this web interface and its API. Recommended: while it's off, anyone who can reach this screen on the network can change it.</p>
         </div>
       </header>
 
@@ -240,6 +241,12 @@
 
   <div id="upgrade-section"></div>
 
+  {# ===== Multi-screen management ===== #}
+  {% include "_management.html" %}
+
+  {# ===== API tokens ===== #}
+  {% include "_api_tokens.html" %}
+
   {# ===== Migrate to Screenly ===== #}
   <section class="settings-section mt-4">
     <header>
@@ -284,37 +291,184 @@
   </section>
   {% endif %}
 
+  {# ===== HTTPS certificate ===== #}
+  <section class="settings-section mt-4" id="web-certificate" x-data="{ uploading: false }">
+    <header>
+      <div>
+        <h2>HTTPS certificate</h2>
+        <p class="settings-section__lede">
+          The certificate this player's web interface uses.
+          {% if web_tls.mode == 'default' %}
+            It is using its own self-signed certificate, so browsers show a warning. Upload a certificate for a name that points at this player to remove the warning.
+          {% elif web_tls.mode == 'custom' %}
+            It is using a certificate you uploaded.
+          {% else %}
+            It gets a Let's Encrypt certificate for {{ web_tls.domain }}, set up with <code>bin/enable_ssl.sh --domain</code>.
+          {% endif %}
+        </p>
+      </div>
+      <div class="settings-section__actions">
+        {% if web_tls.mode != 'default' %}
+        <form method="post" action="{% url 'anthias_app:settings_certificate_revert' %}" class="inline m-0">
+          {% csrf_token %}
+          <button type="submit" id="btn-certificate-revert" class="app-btn app-btn-outline-dark">
+            <i class="ti ti-arrow-back-up"></i><span>Revert to default</span>
+          </button>
+        </form>
+        {% endif %}
+        <button type="button" id="btn-certificate-upload" class="app-btn app-btn-primary" @click="uploading = !uploading">
+          <i class="ti ti-upload"></i><span>Upload certificate</span>
+        </button>
+      </div>
+    </header>
+
+    {% if web_tls.certificate %}
+    <div class="settings-section__row" id="web-certificate-details">
+      <div>
+        <strong>{{ web_tls.certificate.sans.0|default:web_tls.certificate.subject }}</strong>
+        {% if web_tls.certificate.self_signed %}<span class="settings-section__badge settings-section__badge--muted">Self-signed</span>{% endif %}
+        <p class="settings-section__lede">
+          Names: {{ web_tls.certificate.sans|join:", "|default:"none" }}<br>
+          Subject: {{ web_tls.certificate.subject }}<br>
+          Issued by: {% if web_tls.certificate.self_signed %}itself (self-signed){% else %}{{ web_tls.certificate.issuer }}{% endif %}<br>
+          Expires: {{ web_tls.certificate.not_after|date:"Y-m-d" }}
+        </p>
+      </div>
+    </div>
+    {% endif %}
+
+    <div class="settings-section__row" x-data="{ copied: false }">
+      <div>
+        <strong>Screen identity</strong>
+        <p class="settings-section__lede">
+          SHA-256 fingerprint of this player's own certificate. Other Anthias players use it to recognize this one. Uploading a web certificate never changes it.<br>
+          <code id="node-fingerprint" class="break-all">{{ web_tls.node_fingerprint }}</code>
+        </p>
+      </div>
+      <div class="settings-section__actions">
+        <button type="button" class="app-btn app-btn-outline-dark" id="btn-copy-fingerprint"
+          @click="const v = document.getElementById('node-fingerprint').textContent.trim(); const done = () => { copied = true; setTimeout(() => copied = false, 2000) }; if (window.isSecureContext && navigator.clipboard) { navigator.clipboard.writeText(v).then(done) } else { const r = document.createRange(); r.selectNodeContents(document.getElementById('node-fingerprint')); const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r); if (document.execCommand('copy')) done() }">
+          <i class="ti" :class="copied ? 'ti-check' : 'ti-copy'" aria-hidden="true"></i>
+          <span x-text="copied ? 'Copied' : 'Copy'">Copy</span>
+        </button>
+      </div>
+    </div>
+
+    <form
+      method="post"
+      action="{% url 'anthias_app:settings_certificate_upload' %}"
+      enctype="multipart/form-data"
+      x-show="uploading"
+      x-cloak
+      class="settings-stack mt-4"
+      id="web-certificate-form"
+    >
+      {% csrf_token %}
+      <p class="settings-section__lede m-0">
+        PEM files. The certificate may already include its chain; otherwise add the chain separately, leaf issuer first. The key must not be passphrase-protected.
+      </p>
+      <label for="certificate">Certificate</label>
+      <input type="file" class="app-input" id="certificate" name="certificate" accept=".pem,.crt,.cer" required>
+      <label for="private_key">Private key</label>
+      <input type="file" class="app-input" id="private_key" name="private_key" accept=".pem,.key" required>
+      <label for="chain">Chain (optional)</label>
+      <input type="file" class="app-input" id="chain" name="chain" accept=".pem,.crt,.cer">
+      <div>
+        <button type="submit" id="btn-certificate-install" class="app-btn app-btn-primary">
+          <i class="ti ti-lock"></i><span>Check &amp; install</span>
+        </button>
+      </div>
+    </form>
+  </section>
+
   {# ===== Backup & restore ===== #}
-  <section class="settings-section mt-4">
+  <section class="settings-section mt-4" id="backup" x-data="{ keys: false, restoreFile: '' }">
     <header>
       <div>
         <h2>Backup & restore</h2>
         <p class="settings-section__lede">Download a tarball of your settings and asset metadata, or recover from one.</p>
       </div>
-      <div class="settings-section__actions" x-data>
-        <form method="post" action="{% url 'anthias_app:settings_backup' %}" class="inline m-0">
+      <div class="settings-section__actions">
+        <form method="post" action="{% url 'anthias_app:settings_backup' %}" class="inline m-0" id="backup-form">
           {% csrf_token %}
           <button type="submit" id="btn-backup" class="app-btn app-btn-outline-dark">
             <i class="ti ti-download"></i><span>Get backup</span>
           </button>
         </form>
-        <form method="post" action="{% url 'anthias_app:settings_recover' %}" enctype="multipart/form-data" class="inline m-0">
-          {% csrf_token %}
-          <input
-            type="file"
-            name="backup_upload"
-            id="backup_upload"
-            accept=".tar.gz,.tgz,application/x-tar,application/gzip"
-            hidden
-            @change="if ($event.target.files.length) $event.target.form.requestSubmit()"
-          >
-          <button type="button" id="btn-upload" class="app-btn app-btn-primary"
-            @click="document.getElementById('backup_upload').click()">
-            <i class="ti ti-upload"></i><span>Upload &amp; recover</span>
-          </button>
-        </form>
+        <button type="button" id="btn-upload" class="app-btn app-btn-primary"
+          @click="$refs.backupUpload.click()">
+          <i class="ti ti-upload"></i><span>Upload &amp; recover</span>
+        </button>
       </div>
     </header>
+
+    {% comment %}
+    Device keys (lib/identity_backup.py): opt-in and always encrypted,
+    like pfSense's / OPNsense's encrypted configuration backups. The
+    fields belong to the two forms above through their form= attribute.
+    {% endcomment %}
+    <div class="flex justify-between items-center gap-4 py-2 border-t border-divider">
+      <div class="min-w-0">
+        <label class="block font-semibold text-sm" for="include_keys">Include this device's keys</label>
+        <p class="text-xs text-fg-muted mt-1 mb-0">
+          Its certificate{% if controller_mode %}, the multi-screen CA{% endif %} and the key that protects stored tokens, encrypted with a password you choose.
+          Restoring them on new hardware keeps {% if controller_mode %}your screens connected without joining again{% else %}this device's identity{% endif %}.
+          Keep that backup safe: it can stand in for this device.
+        </p>
+      </div>
+      <div class="app-check app-switch m-0 flex-none">
+        <input type="checkbox" class="app-check-input" id="include_keys" name="include_keys" value="true" form="backup-form" x-model="keys">
+      </div>
+    </div>
+    <div class="app-form-grid mt-2" x-show="keys" x-cloak>
+      {% if auth_backend %}
+      <div class="app-floating">
+        <input type="password" class="app-input" id="keys_current_password" name="current_password" form="backup-form" placeholder=" " autocomplete="current-password" :required="keys">
+        <label for="keys_current_password">Your current sign-in password</label>
+      </div>
+      {% else %}
+      <p class="text-xs text-fg-muted m-0" id="keys-auth-off">Turn on authentication to export the device keys.</p>
+      {% endif %}
+      <div class="app-floating">
+        <input type="password" class="app-input" id="keys_password" name="keys_password" form="backup-form" placeholder=" " autocomplete="new-password" minlength="8" :required="keys">
+        <label for="keys_password">Keys password (8+ characters)</label>
+      </div>
+      <div class="app-floating">
+        <input type="password" class="app-input" id="keys_password_2" name="keys_password_2" form="backup-form" placeholder=" " autocomplete="new-password" minlength="8" :required="keys">
+        <label for="keys_password_2">Confirm keys password</label>
+      </div>
+    </div>
+    {% comment %}
+    Restoring replaces this device's settings and content, so picking a
+    file only opens this confirmation step; nothing is uploaded until
+    "Restore" is clicked.
+    {% endcomment %}
+    <form method="post" action="{% url 'anthias_app:settings_recover' %}" enctype="multipart/form-data"
+      id="recover-form" class="backup__restore" x-show="restoreFile" x-cloak>
+      {% csrf_token %}
+      <input
+        type="file"
+        name="backup_upload"
+        id="backup_upload"
+        x-ref="backupUpload"
+        accept=".tar.gz,.tgz,application/x-tar,application/gzip"
+        hidden
+        @change="restoreFile = $event.target.files.length ? $event.target.files[0].name : ''"
+      >
+      <p class="backup__restore-title"><i class="ti ti-alert-triangle" aria-hidden="true"></i> Restore <strong x-text="restoreFile"></strong>?</p>
+      <p class="settings-section__lede m-0">This replaces this device's settings, schedule and content with the ones in the backup.</p>
+      <div class="app-floating">
+        <input type="password" class="app-input" id="recover_keys_password" name="keys_password" placeholder=" " autocomplete="off">
+        <label for="recover_keys_password">Keys password (only if the backup includes device keys)</label>
+      </div>
+      <div class="flex gap-2">
+        <button type="submit" id="btn-restore-confirm" class="app-btn app-btn-primary">
+          <i class="ti ti-upload" aria-hidden="true"></i><span>Restore</span>
+        </button>
+        <button type="button" class="app-btn app-btn-outline-dark" id="btn-restore-cancel"
+          @click="restoreFile = ''; $refs.backupUpload.value = ''">Cancel</button>
+      </div>
+    </form>
   </section>
 
   {# ===== System controls ===== #}
@@ -337,13 +491,14 @@
     <div
       x-show="pending"
       x-cloak
+      x-trap="pending"
       class="modal-overlay"
       @keydown.escape.window="pending = null"
       @click.self="pending = null"
     >
-      <div class="modal-card modal-card--sm">
+      <div class="modal-card modal-card--sm" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="power-modal-title">
         <div class="modal-card__header">
-          <h2 x-text="pending === 'reboot' ? 'Reboot device?' : 'Shut down device?'"></h2>
+          <h2 id="power-modal-title" x-text="pending === 'reboot' ? 'Reboot device?' : 'Shut down device?'">Reboot device?</h2>
           <button type="button" class="modal-card__close" @click="pending = null" aria-label="Close">
             <i class="ti ti-x"></i>
           </button>

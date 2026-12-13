@@ -8,14 +8,20 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
+import urllib.parse
+import uuid
 from collections.abc import AsyncGenerator, Generator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
-from os import getenv, makedirs, path, remove
-from typing import Any
+from enum import StrEnum
+from os import getenv, listdir, makedirs, path, remove
+from typing import Any, Protocol
 
+from anthias_common import native
 from anthias_common.utils import STAGED_UPLOAD_DIR
 from anthias_common.version import get_anthias_release
+from anthias_server.lib import backup_paths
 
 logger = logging.getLogger(__name__)
 
@@ -25,21 +31,9 @@ directories = ['.anthias', 'anthias_assets']
 # Recognise them so users can still restore pre-rename backups.
 legacy_directories = ['.screenly', 'screenly_assets']
 
-# The runtime is exactly two things: a config directory and a media
-# store. Backup and restore work off a *whitelist* of what belongs in
-# them — a backup ships only these, and a restore writes only these.
-# Anything else that happens to sit under the config dir (SSL keys the
-# operator installed, a Caddyfile, the playback-stats log, or a file a
-# crafted archive tries to smuggle in) is not runtime state, so it is
-# neither shipped nor restored. Whitelisting rather than blacklisting is
-# deliberate: we do not try to enumerate every dangerous file (SSH keys
-# and the like), we simply refuse everything we do not positively
-# recognise as ours.
-_CONFIG_DIRS = ('.anthias', '.screenly')
-_ASSET_DIRS = ('anthias_assets', 'screenly_assets')
-
-# The database files under the config dir, current and legacy names.
-_DB_FILES = ('anthias.db', 'screenly.db')
+_CONFIG_DIRS = backup_paths.CONFIG_DIRS
+_ASSET_DIRS = backup_paths.ASSET_DIRS
+_DB_FILES = backup_paths.DB_FILES
 
 # SQLite's per-database sidecars. These are NOT runtime state: they are
 # the tail of the write-ahead log and its shared-memory index, both only
@@ -61,20 +55,29 @@ _DB_FILES = ('anthias.db', 'screenly.db')
 # a restore clears the sidecars of each database it restores.
 _DB_SIDECAR_SUFFIXES = ('-wal', '-shm', '-journal')
 
-# The files the runtime keeps directly under the config dir: the
-# settings file, the metadata database, and the default-asset manifest,
-# under both the current and legacy names.
-_CONFIG_FILES = frozenset(
-    {
-        'anthias.conf',
-        'default_assets.yml',
-        'screenly.conf',
-        *_DB_FILES,
-    }
-)
-# Sub-directories of the config dir that are part of the runtime — the
-# django-dbbackup dumps (and their metadata sidecars) live here.
-_CONFIG_SUBTREES = ('backups',)
+_CONFIG_FILES = backup_paths.CONFIG_FILES
+_CONFIG_SUBTREES = backup_paths.CONFIG_SUBTREES
+
+
+class _MemberChecks(Protocol):
+    """The name checks ``backup_paths`` and ``anthias_native`` share."""
+
+    def is_runtime_member(self, name: str, /) -> bool: ...
+
+    def is_safe_member_name(self, name: str, /) -> bool: ...
+
+
+def _load_member_checks() -> _MemberChecks:
+    """The Rust member checks, unless ``ANTHIAS_NATIVE_DISABLE`` says no."""
+    if native.enabled('backup'):
+        from anthias_native import backup as native_backup
+
+        return native_backup
+    logger.info('Backup member checks: using the Python implementation')
+    return backup_paths
+
+
+_member_checks = _load_member_checks()
 
 
 # Busy-wait budget for the pre-backup snapshot. In WAL mode the snapshot
@@ -82,6 +85,12 @@ _CONFIG_SUBTREES = ('backups',)
 # has to outlast a writer mid-transaction. Past that the archive falls
 # back to the file as it sits on disk.
 _SNAPSHOT_TIMEOUT_S = 10.0
+
+# How long a restore waits for the live database's write lock before it
+# gives up. Restoring goes through SQLite (see
+# ``_restore_database_online``), so it only has to outlast a writer
+# mid-transaction; the viewer has been told to stop by then.
+_RESTORE_TIMEOUT_S = 30.0
 
 
 def _db_paths(home: str) -> list[str]:
@@ -272,32 +281,9 @@ def _clear_db_sidecars(db_paths: set[str]) -> None:
 def _is_runtime_member(name: str) -> bool:
     """True if a tar member is part of the Anthias runtime.
 
-    The whitelist both directions run through:
-
-    * the config dir itself, its known files (see ``_CONFIG_FILES``),
-      and its runtime sub-trees (see ``_CONFIG_SUBTREES``);
-    * the media store and any asset beneath it.
-
-    Everything else — keys, logs, a Caddyfile, an atomic-write sidecar,
-    a path a hostile archive invents — is not ours and returns False.
-    Path confinement to the extraction root is enforced separately by
-    ``_safe_tar_member``.
+    See ``backup_paths.is_runtime_member`` for the whitelist.
     """
-    parts = name.replace('\\', '/').strip('/').split('/')
-    if not parts or parts == ['']:
-        return False
-    top, rest = parts[0], parts[1:]
-    if top in _ASSET_DIRS:
-        # The media store holds arbitrary user files; the whole subtree
-        # is runtime state.
-        return True
-    if top in _CONFIG_DIRS:
-        if not rest:
-            return True  # the config directory entry itself
-        if len(rest) == 1 and rest[0] in _CONFIG_FILES:
-            return True
-        return rest[0] in _CONFIG_SUBTREES
-    return False
+    return _member_checks.is_runtime_member(name)
 
 
 def _exclude_from_backup(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
@@ -347,15 +333,11 @@ def _safe_tar_member(member: tarfile.TarInfo, dest_root: str) -> bool:
     silent skips are visible.
     """
     name = member.name
-    if not name or name.startswith('/') or os.path.isabs(name):
-        return False
-    parts = name.replace('\\', '/').split('/')
-    if any(p in ('', '..') for p in parts):
-        return False
-    # Whitelist: restore only files that belong to the runtime. Anything
-    # else in the archive is skipped, so a crafted backup can neither
-    # plant a key nor drop a stray file on the device.
-    if not _is_runtime_member(name):
+    # Name-only checks: absolute paths, '..' or empty components, and
+    # the runtime whitelist (see ``backup_paths.is_safe_member_name``).
+    # The whitelist is what keeps a crafted backup from planting a key
+    # or dropping a stray file on the device.
+    if not _member_checks.is_safe_member_name(name):
         return False
     if not (member.isfile() or member.isdir()):
         return False
@@ -368,6 +350,10 @@ def _safe_tar_member(member: tarfile.TarInfo, dest_root: str) -> bool:
 
 class BackupRecoverError(Exception):
     """Raised when a backup archive cannot be safely recovered."""
+
+
+class DeviceKeysError(BackupRecoverError):
+    """The device keys in a backup could not be opened (wrong password)."""
 
 
 class IncompatibleBackupError(BackupRecoverError):
@@ -424,22 +410,41 @@ def _current_schema_version() -> int | None:
         return None
 
 
-def _build_manifest() -> dict[str, Any]:
-    return {
+def _build_manifest(device_keys: bool = False) -> dict[str, Any]:
+    manifest: dict[str, Any] = {
         'format': BACKUP_FORMAT_VERSION,
         'anthias_version': get_anthias_release(),
         'schema_version': _current_schema_version(),
         'created_at': datetime.now(UTC).isoformat(),
     }
+    if device_keys:
+        manifest['device_keys'] = True
+    return manifest
 
 
-def _add_manifest(tar: tarfile.TarFile) -> None:
-    """Write the version manifest into an archive as it is built."""
-    payload = json.dumps(_build_manifest(), indent=2).encode('utf-8')
-    info = tarfile.TarInfo(BACKUP_MANIFEST_NAME)
+def _add_bytes(tar: tarfile.TarFile, name: str, payload: bytes) -> None:
+    info = tarfile.TarInfo(name)
     info.size = len(payload)
     info.mtime = int(datetime.now(UTC).timestamp())
+    info.mode = 0o600
     tar.addfile(info, io.BytesIO(payload))
+
+
+def _add_manifest(
+    tar: tarfile.TarFile, device_keys: bytes | None = None
+) -> None:
+    """Write the version manifest (and the opt-in, encrypted device
+    keys, see ``lib.identity_backup``) into an archive as it is built."""
+    from anthias_server.lib import identity_backup
+
+    manifest = _build_manifest(device_keys is not None)
+    _add_bytes(
+        tar,
+        BACKUP_MANIFEST_NAME,
+        json.dumps(manifest, indent=2).encode('utf-8'),
+    )
+    if device_keys is not None:
+        _add_bytes(tar, identity_backup.MEMBER, device_keys)
 
 
 def _read_manifest(tar: tarfile.TarFile) -> dict[str, Any] | None:
@@ -523,6 +528,38 @@ def _upgrade_restored_database() -> None:
         )
 
 
+def _forget_restored_credentials() -> None:
+    """Revoke every API token and drop every controller pairing that
+    came in with a restored database.
+
+    A backup is a copy of the database, token hashes included. Without
+    this, restoring device A's backup onto device B would make A's
+    tokens (and A's controller) valid on B, and a restore could plant a
+    token that survives revoking the one used to upload it. Tokens are
+    cheap to issue again; the operator re-creates the ones they need
+    and re-joins the controller.
+    """
+    try:
+        from django.db import connections
+        from django.utils import timezone
+
+        from anthias_server.app.models import ApiToken, ManagementController
+        from anthias_server.lib import management
+
+        connections.close_all()
+        controllers = list(
+            ManagementController.objects.select_related('token')
+        )
+        ApiToken.objects.filter(revoked_at__isnull=True).update(
+            revoked_at=timezone.now()
+        )
+        if controllers or management.management_enabled():
+            management._revoke_and_forget(controllers)
+        logger.info('Revoked the API tokens carried by the restored backup')
+    except Exception:
+        logger.exception('Revoking restored API tokens failed')
+
+
 # gzip level for backup archives. The bulk of a backup is video/image
 # assets that are already compressed, so the default level 9 burns
 # minutes of single-core CPU on an SBC for ~no size win — measured
@@ -545,7 +582,7 @@ def backup_archive_name(name: str = default_archive_name) -> str:
     )
 
 
-def stream_backup() -> Generator[bytes]:
+def stream_backup(device_keys: bytes | None = None) -> Generator[bytes]:
     """Yield a backup tar.gz as it is being built.
 
     The download path used to write the whole archive to disk before
@@ -579,7 +616,7 @@ def stream_backup() -> Generator[bytes]:
                     compresslevel=BACKUP_COMPRESSLEVEL,
                 ) as tar,
             ):
-                _add_manifest(tar)
+                _add_manifest(tar, device_keys)
                 _add_runtime_tree(tar, home)
         except BrokenPipeError:
             logger.info('backup download cancelled by the client')
@@ -606,7 +643,9 @@ def stream_backup() -> Generator[bytes]:
             raise produce_error[0]
 
 
-async def astream_backup() -> AsyncGenerator[bytes]:
+async def astream_backup(
+    device_keys: bytes | None = None,
+) -> AsyncGenerator[bytes]:
     """Async front-end to stream_backup() for the ASGI download view.
 
     StreamingHttpResponse only *streams* an asynchronous iterator under
@@ -631,7 +670,7 @@ async def astream_backup() -> AsyncGenerator[bytes]:
     wedging unrelated sync work.
     """
     loop = asyncio.get_running_loop()
-    gen = stream_backup()
+    gen = stream_backup(device_keys)
     executor = ThreadPoolExecutor(
         max_workers=1, thread_name_prefix='backup-stream-reader'
     )
@@ -661,6 +700,43 @@ async def astream_backup() -> AsyncGenerator[bytes]:
             executor.shutdown(wait=False)
 
 
+# How long an archive written by create_backup() (the REST API path)
+# stays downloadable. The API returns its name for an immediate fetch;
+# leaving archives around indefinitely kept a copy of the secret key
+# and the password hash on disk for anyone who could guess the name.
+BACKUP_ARCHIVE_TTL_S = 60 * 60
+
+
+def archive_expired(file_path: str, now: float | None = None) -> bool:
+    try:
+        mtime = path.getmtime(file_path)
+    except OSError:
+        return False
+    return (now if now is not None else time.time()) - mtime > (
+        BACKUP_ARCHIVE_TTL_S
+    )
+
+
+def prune_archives(directory: str, now: float | None = None) -> int:
+    """Delete expired backup archives in ``directory``. Never raises."""
+    removed = 0
+    try:
+        names = listdir(directory)
+    except OSError:
+        return 0
+    for entry in names:
+        if not entry.endswith('.tar.gz'):
+            continue
+        full = path.join(directory, entry)
+        if path.isfile(full) and archive_expired(full, now):
+            try:
+                remove(full)
+                removed += 1
+            except OSError:
+                logger.warning('Could not remove expired backup %s', full)
+    return removed
+
+
 def create_backup(name: str = default_archive_name) -> str:
     home = getenv('HOME') or ''
     archive_name = backup_archive_name(name)
@@ -668,6 +744,7 @@ def create_backup(name: str = default_archive_name) -> str:
 
     if not path.exists(path.join(home, static_dir)):
         makedirs(path.join(home, static_dir), exist_ok=True)
+    prune_archives(path.join(home, static_dir))
 
     if path.isfile(file_path):
         remove(file_path)
@@ -685,7 +762,218 @@ def create_backup(name: str = default_archive_name) -> str:
     return archive_name
 
 
-def recover(file_path: str) -> None:
+def _is_asset_member(name: str) -> bool:
+    """True for a tar member that lives inside the media store."""
+    parts = name.replace('\\', '/').strip('/').split('/')
+    return len(parts) > 1 and parts[0] in _ASSET_DIRS
+
+
+class _RestoreTimeout(Exception):
+    """The live database stayed locked past ``_RESTORE_TIMEOUT_S``."""
+
+
+def _restore_database_online(
+    tar: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    home: str,
+    extract_kwargs: dict[str, Any],
+) -> bool:
+    """Copy an archived database into the live one through SQLite.
+
+    Returns False, having written nothing, when there is no live
+    database to restore into (or the file there is not one); the caller
+    then extracts the member as a plain file, which is safe because no
+    connection can be open on a database that does not exist.
+
+    Writing the archived file over the live one is not safe while it
+    is open. The server keeps one SQLite connection per worker thread,
+    and Celery and the viewer keep their own, each with the old
+    ``-shm`` mapped. Overwriting the main file and deleting its
+    sidecars under them leaves those handles on a write-ahead-log index
+    that no longer exists: the next write on the restored database
+    makes a new one, and every other connection then fails with
+    ``disk I/O error`` until it happens to be dropped. On a device that
+    meant the web interface answering 500 for up to half a minute after
+    a restore that had reported success.
+
+    The online-backup API instead writes the archived pages into the
+    live database as one ordinary write transaction, through its own
+    WAL. Every open connection sees the restored contents on its next
+    read and nothing has to be deleted, so the old log can never be
+    replayed into the new file either. The database also stays in the
+    journal mode it was in, whatever mode the archived copy used.
+    """
+    target = path.realpath(path.join(home, member.name))
+    root = path.realpath(home)
+    if not target.startswith(root + os.sep):
+        raise BackupRecoverError(
+            f'Refusing to restore {member.name!r} outside {home!r}.'
+        )
+    if not path.isfile(target) or not _is_sqlite_database(target):
+        return False
+
+    # Stage the archived copy beside the live file, under a name no
+    # database lookup will ever open, and read it from there.
+    directory = path.dirname(member.name)
+    staged_name = f'{directory}/.restore-{uuid.uuid4().hex}.tmp'
+    staged_path = path.realpath(path.join(root, staged_name))
+    if not staged_path.startswith(root + os.sep):
+        raise BackupRecoverError(
+            f'Refusing to restore {member.name!r} outside {home!r}.'
+        )
+    try:
+        tar.extract(
+            member.replace(name=staged_name, deep=False), **extract_kwargs
+        )
+        if not _is_sqlite_database(staged_path):
+            raise BackupRecoverError(
+                f'{member.name!r} in the backup is not a database.'
+            )
+        # immutable=1: a read with no locking and no sidecars, so a
+        # staged copy in WAL mode does not grow a -wal / -shm of its own.
+        src = sqlite3.connect(
+            f'file:{urllib.parse.quote(staged_path)}?immutable=1', uri=True
+        )
+        try:
+            dst = sqlite3.connect(target, timeout=_RESTORE_TIMEOUT_S)
+            try:
+                deadline = time.monotonic() + _RESTORE_TIMEOUT_S
+
+                def give_up_when_late(
+                    status: int, remaining: int, total: int
+                ) -> None:
+                    # ``Connection.backup()`` retries SQLITE_BUSY with no
+                    # limit; raising here is the only way to bound it,
+                    # and the destination is left untouched when it does.
+                    if time.monotonic() > deadline:
+                        raise _RestoreTimeout(target)
+
+                src.backup(dst, progress=give_up_when_late)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+    except _RestoreTimeout:
+        raise BackupRecoverError(
+            f'The database stayed locked for {_RESTORE_TIMEOUT_S:.0f}s; '
+            'nothing was restored into it.'
+        ) from None
+    finally:
+        try:
+            remove(staged_path)
+        except FileNotFoundError:
+            pass
+    return True
+
+
+def _is_sqlite_database(file_path: str) -> bool:
+    """True if ``file_path`` starts with the SQLite 3 header."""
+    try:
+        with open(file_path, 'rb') as f:
+            return f.read(16) == b'SQLite format 3\x00'
+    except OSError:
+        return False
+
+
+def _extract_asset_atomically(
+    tar: tarfile.TarFile,
+    member: tarfile.TarInfo,
+    home: str,
+    extract_kwargs: dict[str, Any],
+) -> None:
+    """Extract one media-store file via a sibling temp name + ``os.replace``.
+
+    ``tar.extract`` writes straight to the member's final path, so an
+    asset that already exists on the device is truncated and then
+    refilled in place — while the viewer may be fetching that exact
+    file over ``/anthias_assets/<name>``. Django's ``FileResponse``
+    declares ``Content-Length`` from the file as it is at the moment
+    the response is built and then streams the same open fd to EOF, so
+    a restore that lands a *larger* copy makes the body overrun the
+    header (uvicorn: "Response content longer than Content-Length",
+    Sentry ANTHIAS-37) and a *smaller* one makes it fall short
+    ("Response content shorter than Content-Length"). Either way the
+    viewer has already been handed a spliced half-old/half-new image.
+
+    Staging to a sibling and renaming makes the swap a single inode
+    change: an in-flight response keeps reading the inode it opened and
+    still matches the length it promised, and no request can ever
+    observe a half-written asset. This is the same contract every other
+    writer of the media store already keeps (``processing.py``,
+    ``celery_tasks.py``, ``views.py``, ``integrations/ingest.py``) —
+    restore was the one path that did not.
+
+    The staging name is dot-prefixed *and* ``.tmp``-suffixed so both of
+    ``views_files.anthias_assets``' transient-file guards refuse to
+    serve it, ``_exclude_from_backup`` keeps it out of the next
+    archive, and the hourly ``cleanup()`` sweep collects it if the
+    process dies between the extract and the rename.
+    """
+    directory = path.dirname(member.name)
+    staged_name = f'{directory}/.restore-{uuid.uuid4().hex}.tmp'
+    staged = member.replace(name=staged_name, deep=False)
+    # The caller already ran _safe_tar_member, but both paths below are
+    # built from archive entry names and handed to os.replace/remove, so
+    # confirm they stay under home right where they are used.
+    root = path.realpath(home)
+    staged_path = path.realpath(path.join(root, staged_name))
+    final_path = path.realpath(path.join(root, member.name))
+    if not (
+        staged_path.startswith(root + os.sep)
+        and final_path.startswith(root + os.sep)
+    ):
+        raise BackupRecoverError(
+            f'Refusing to restore {member.name!r} outside {home!r}.'
+        )
+    try:
+        tar.extract(staged, **extract_kwargs)
+        os.replace(staged_path, final_path)
+    except BaseException:
+        try:
+            remove(staged_path)
+        except OSError:
+            pass
+        raise
+
+
+class KeysRestore(StrEnum):
+    """What happened to the device keys a backup may carry."""
+
+    NONE = 'none'  # the backup has none
+    RESTORED = 'restored'
+    SKIPPED = 'skipped'  # present, but no password was given
+
+
+def _read_device_keys(
+    tar: tarfile.TarFile, password: str | None
+) -> tuple[KeysRestore, dict[str, bytes]]:
+    """Open the device keys before anything is written.
+
+    A wrong password raises (BackupRecoverError), so a restore never
+    goes half way and then fails on the keys.
+    """
+    from anthias_server.lib import identity_backup
+
+    try:
+        member = tar.getmember(identity_backup.MEMBER)
+    except KeyError:
+        return KeysRestore.NONE, {}
+    if not password:
+        return KeysRestore.SKIPPED, {}
+    fobj = tar.extractfile(member) if member.isfile() else None
+    if fobj is None or member.size > identity_backup.MAX_BUNDLE_BYTES:
+        raise DeviceKeysError('The device keys in this backup are unreadable.')
+    try:
+        files = identity_backup.unpack(fobj.read(), password)
+    except identity_backup.IdentityBackupError as exc:
+        raise DeviceKeysError(str(exc)) from exc
+    return KeysRestore.RESTORED, files
+
+
+def recover(file_path: str, keys_password: str | None = None) -> KeysRestore:
+    """Restore a backup. ``keys_password`` opens its device keys."""
+    from anthias_server.lib import identity_backup
+
     home = getenv('HOME')
     if not home:
         logger.error('No HOME variable')
@@ -704,6 +992,7 @@ def recover(file_path: str) -> None:
         # write anything. Raises IncompatibleBackupError, which the
         # recover views surface with its "upgrade first" message.
         _check_backup_compatibility(_read_manifest(tar))
+        keys_state, key_files = _read_device_keys(tar, keys_password)
 
         # Manually iterate so each member is validated before any
         # filesystem write. Avoids tarfile.extractall's older
@@ -716,11 +1005,15 @@ def recover(file_path: str) -> None:
         if hasattr(tarfile, 'data_filter'):
             extract_kwargs['filter'] = 'data'
         restored_dbs: set[str] = set()
+        restored_any_db = False
         try:
             for member in tar.getmembers():
-                # The manifest is metadata read above, not runtime state;
-                # never write it to disk.
-                if member.name == BACKUP_MANIFEST_NAME:
+                # The manifest and the device keys were read above; they
+                # are not runtime state and never go to disk as-is.
+                if member.name in (
+                    BACKUP_MANIFEST_NAME,
+                    identity_backup.MEMBER,
+                ):
                     continue
                 # Archives written before the sidecars were dropped still
                 # carry them. They are not unsafe in the path-traversal
@@ -738,9 +1031,20 @@ def recover(file_path: str) -> None:
                         member.name,
                     )
                     continue
-                tar.extract(member, **extract_kwargs)
                 if member.isfile() and _is_db_file(member.name):
-                    # On an upgraded device ``.screenly`` and
+                    db_path = path.join(home, member.name)
+                    restored_any_db = True
+                    # A live database is restored into through SQLite,
+                    # so the connections the server, Celery and the
+                    # viewer hold on it stay valid. See
+                    # _restore_database_online.
+                    if _restore_database_online(
+                        tar, member, home, extract_kwargs
+                    ):
+                        continue
+                    tar.extract(member, **extract_kwargs)
+                    # No live database was there, so the file was written
+                    # as-is. On an upgraded device ``.screenly`` and
                     # ``screenly.db`` are back-compat symlinks to
                     # ``.anthias/anthias.db`` (bin/migrate_legacy_paths.sh),
                     # so a pre-rebrand archive's database is extracted
@@ -748,9 +1052,17 @@ def recover(file_path: str) -> None:
                     # WAL beside the file it resolves to, so clear the
                     # sidecars of both the name as written and the file it
                     # landed in.
-                    db_path = path.join(home, member.name)
                     restored_dbs.add(db_path)
                     restored_dbs.add(path.realpath(db_path))
+                elif member.isfile() and _is_asset_member(member.name):
+                    # Swapped in atomically — a live request for this
+                    # asset must never see it half-written. See
+                    # _extract_asset_atomically.
+                    _extract_asset_atomically(
+                        tar, member, home, extract_kwargs
+                    )
+                else:
+                    tar.extract(member, **extract_kwargs)
         finally:
             # The main database file has just been replaced; anything
             # left of the old one's write-ahead log would be replayed
@@ -762,5 +1074,11 @@ def recover(file_path: str) -> None:
     # The archive may hold an older schema; migrate the restored
     # database up to what this system expects.
     _upgrade_restored_database()
+    if restored_any_db:
+        _forget_restored_credentials()
+
+    if key_files:
+        identity_backup.install(key_files)
 
     remove(file_path)
+    return keys_state

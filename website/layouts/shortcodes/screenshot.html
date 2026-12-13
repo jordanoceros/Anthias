@@ -1,0 +1,13 @@
+{{- /* A product screenshot in a docs or landing page.
+
+       Usage: {{< screenshot name="screens" alt="…" caption="…" >}}
+
+       See partials/screenshot-figure.html: a capture missing at build
+       time renders nothing. */ -}}
+{{- if not (.Get "name") -}}
+  {{- errorf "screenshot shortcode needs a name (%s)" .Position -}}
+{{- end -}}
+{{- if not (.Get "alt") -}}
+  {{- errorf "screenshot %q needs alt text (%s)" (.Get "name") .Position -}}
+{{- end -}}
+{{- partial "screenshot-figure.html" (dict "name" (.Get "name") "alt" (.Get "alt") "caption" (.Get "caption")) -}}

@@ -8,13 +8,14 @@
 <div
   x-show="mode"
   x-cloak
+  x-trap="mode"
   class="modal-overlay"
   @keydown.escape.window="closeModal()"
   @click.self="closeModal()"
 >
-  <div class="modal-card">
+  <div class="modal-card" role="dialog" aria-modal="true" tabindex="-1" aria-labelledby="asset-modal-title">
     <div class="modal-card__header">
-      <h2 x-text="mode === 'edit' ? 'Edit asset' : 'Add asset'"></h2>
+      <h2 id="asset-modal-title" x-text="mode === 'edit' ? 'Edit asset' : 'Add asset'">Add asset</h2>
       <button type="button" class="modal-card__close" @click="closeModal()" aria-label="Close">
         <i class="ti ti-x"></i>
       </button>
@@ -28,23 +29,35 @@
     {% endcomment %}
     <div x-show="mode === 'add'">
       <div class="modal-card__body" style="padding-bottom: calc(var(--spacing) * 3)">
-        <ul class="app-tabs mb-4" id="add-asset-nav-tabs">
-          <li class="app-tab-item">
-            <button type="button" id="tab-uri"
+        {% comment %} WAI-ARIA tabs: one tab stop for the whole strip, arrow
+           keys move between tabs and select as they go. The list items
+           are presentation so the tablist owns the tabs directly. {% endcomment %}
+        <ul class="app-tabs mb-4" id="add-asset-nav-tabs"
+          role="tablist" aria-label="Asset source"
+          @keydown.right.prevent="tab = {uri: 'file', file: 'apps', apps: 'uri'}[tab]; $nextTick(() => $el.querySelector('[aria-selected=true]').focus())"
+          @keydown.left.prevent="tab = {uri: 'apps', file: 'uri', apps: 'file'}[tab]; $nextTick(() => $el.querySelector('[aria-selected=true]').focus())">
+          <li class="app-tab-item" role="presentation">
+            <button type="button" id="tab-uri" role="tab"
+              aria-controls="tabpanel-uri"
+              :aria-selected="tab === 'uri'" :tabindex="tab === 'uri' ? 0 : -1"
               class="app-tab-link" :class="tab === 'uri' && 'active'"
               @click="tab = 'uri'">
               <i class="ti ti-link mr-1"></i>From URL
             </button>
           </li>
-          <li class="app-tab-item">
-            <button type="button"
+          <li class="app-tab-item" role="presentation">
+            <button type="button" id="tab-file" role="tab"
+              aria-controls="tabpanel-file"
+              :aria-selected="tab === 'file'" :tabindex="tab === 'file' ? 0 : -1"
               class="app-tab-link upload-asset-tab" :class="tab === 'file' && 'active'"
               @click="tab = 'file'">
               <i class="ti ti-cloud-upload mr-1"></i>Upload file
             </button>
           </li>
-          <li class="app-tab-item">
-            <button type="button" id="tab-apps"
+          <li class="app-tab-item" role="presentation">
+            <button type="button" id="tab-apps" role="tab"
+              aria-controls="tabpanel-apps"
+              :aria-selected="tab === 'apps'" :tabindex="tab === 'apps' ? 0 : -1"
               class="app-tab-link" :class="tab === 'apps' && 'active'"
               @click="tab = 'apps'">
               <i class="ti ti-apps mr-1"></i>Apps
@@ -53,8 +66,8 @@
         </ul>
       </div>
 
+      <div x-show="tab === 'uri'" id="tabpanel-uri" role="tabpanel" aria-labelledby="tab-uri">
       <form
-        x-show="tab === 'uri'"
         method="post"
         action="{% url 'anthias_app:assets_create' %}"
         hx-post="{% url 'anthias_app:assets_create' %}"
@@ -77,6 +90,7 @@
           </button>
         </div>
       </form>
+      </div>
 
       {% comment %} The file tab is NOT htmx-managed. assets_upload reads
          one file per request (request.FILES.get('file_upload')), so a
@@ -87,8 +101,8 @@
          / enctype attributes stay so uploadFiles() can read the endpoint
          URL off the form and the CSRF token off its input.
       {% endcomment %}
+      <div x-show="tab === 'file'" id="tabpanel-file" role="tabpanel" aria-labelledby="tab-file">
       <form
-        x-show="tab === 'file'"
         method="post"
         action="{% url 'anthias_app:assets_upload' %}"
         enctype="multipart/form-data"
@@ -151,6 +165,7 @@
           </button>
         </div>
       </form>
+      </div>
 
       {% comment %} Apps tab — the signage-app store catalog. appsTab()
          (apps.ts) fetches the store index + each manifest client-side
@@ -162,6 +177,7 @@
       {% endcomment %}
       <div
         x-show="tab === 'apps'"
+        id="tabpanel-apps" role="tabpanel" aria-labelledby="tab-apps"
         x-data="appsTab()"
         x-effect="if (tab === 'apps') load()"
         @add-modal-open.window="reset()"
@@ -292,7 +308,7 @@
     {# ---- Edit mode ---- #}
     {% comment %} `advancedOpen` auto-expands when the asset already has any
        non-default value in the Advanced block (weekday subset, day-parting
-       times, nocache, skip_asset_check) so existing settings aren't hidden
+       times, nocache, skip_asset_check, refresh interval, touch) so existing settings aren't hidden
        behind a closed disclosure. `isUploadedAsset` collapses the readonly
        URI row for filesystem-stored uploads — the path is meaningless to
        operators; remote URLs (web pages, hosted media, streaming) keep it.
@@ -322,7 +338,8 @@
                    !editAsset.play_time_to &&
                    !editAsset.nocache &&
                    !editAsset.skip_asset_check &&
-                   !refresh;
+                   !refresh &&
+                   !(editAsset.metadata && editAsset.metadata.interactive === true);
           },
           advancedOpen: false,
         }"
@@ -592,6 +609,59 @@
                   <p class="modal-section__hint mt-2 mb-0">
                     One <code>Name: Value</code> per line, sent only with requests to the asset's own origin (same scheme, host, and port). Leave empty for none.
                   </p>
+                  {% comment %}
+                    Touch-interactive page (SIRI-2498). Stored in
+                    metadata.interactive / metadata.idle_timeout_s. The
+                    hidden "false" pairs with the checkbox so an unchecked
+                    box still posts; assets_update only touches these keys
+                    when the field is present (webpage edits).
+                  {% endcomment %}
+                  <div class="modal-section__divider"></div>
+                  <div x-data="{ interactive: !!(editAsset.metadata && editAsset.metadata.interactive === true) }">
+                    <div class="app-check app-switch m-0">
+                      <input type="hidden" name="interactive" value="false">
+                      <input type="checkbox" class="app-check-input" id="edit-interactive" name="interactive" value="true" x-model="interactive">
+                      <label class="app-check-label ml-2" for="edit-interactive">Interactive (touch)</label>
+                    </div>
+                    <div class="app-floating app-floating--lifted mt-3" x-show="interactive">
+                      <input type="number" class="app-input" id="edit-idle-timeout"
+                        name="idle_timeout_s"
+                        min="{{ idle_timeout_s_min }}" max="{{ idle_timeout_s_max }}" step="1"
+                        :value="(editAsset.metadata && editAsset.metadata.idle_timeout_s) || {{ idle_timeout_s_default }}">
+                      <label for="edit-idle-timeout">Reset after idle (seconds)</label>
+                    </div>
+                    <p class="modal-section__hint mt-2 mb-0">
+                      Lets people use the page on a touchscreen. While someone is using it the playlist waits; after this many seconds without a touch the page starts over and the playlist moves on.
+                    </p>
+                    {% comment %}
+                      Extra sites an interactive page may open (metadata.allowed_sites),
+                      one per line. Parsed and sanitised by parse_allowed_sites_lines.
+                    {% endcomment %}
+                    <div x-show="interactive">
+                      {% comment %}
+                        Touch to start (Asset.touch_home). Only one asset can
+                        have it; saving it here takes it from any other.
+                      {% endcomment %}
+                      <div class="app-check app-switch m-0 mt-3">
+                        <input type="hidden" name="touch_home" value="false">
+                        <input type="checkbox" class="app-check-input" id="edit-touch-home" name="touch_home" value="true" :checked="editAsset.touch_home === true">
+                        <label class="app-check-label ml-2" for="edit-touch-home">Start here on touch</label>
+                      </div>
+                      <p class="modal-section__hint mt-2 mb-0">
+                        A touch on any other asset jumps straight to this page. Only one asset can have this; switching it on here switches it off for the other.
+                      </p>
+                      <div class="app-floating app-floating--lifted mt-3">
+                        <textarea class="app-input" id="edit-allowed-sites"
+                          name="allowed_sites" rows="3"
+                          placeholder="booking.example.com"
+                          :value="(editAsset.metadata && editAsset.metadata.allowed_sites) ? editAsset.metadata.allowed_sites.join('\n') : ''"></textarea>
+                        <label for="edit-allowed-sites">Allowed sites</label>
+                      </div>
+                      <p class="modal-section__hint mt-2 mb-0">
+                        The page can always open other pages on its own site. To let it open other sites too, list them here, one per line: a host such as <code>booking.example.com</code>, <code>*.example.com</code> for a site and all its subdomains, or <code>https://pay.example.com</code> to pin the scheme. Everything else is blocked.
+                      </p>
+                    </div>
+                  </div>
                 </div>
               </template>
             </div>

@@ -18,14 +18,14 @@ post-provisioning: >-
 
   * Video feeds (RTSP)
 
-  Thanks to Balena [OpenFleets](https://hub.balena.io/organizations/screenly_ose/fleets), you benefit from having automatic updates. As soon as updates are shipped, they will be deployed to your device.
+  Releases are managed by the IT team. Existing screens retain their local content and settings.
 
 assets:
   repository:
     type: "blob.asset"
     data:
-      url: "https://github.com/Screenly/Anthias/"
+      url: "https://github.com/jordanoceros/Anthias/"
   logo:
     type: "blob.asset"
     data:
-      url: "https://anthias.screenly.io/img/anthias-icon.svg"
+      url: "https://raw.githubusercontent.com/jordanoceros/Anthias/master/.balena/anthias-icon-512.png"

@@ -41,6 +41,36 @@ void MainWindow::setRequestHeaders(const QString &headersJson)
     view->setRequestHeaders(headersJson);
 }
 
+void MainWindow::setInteractive(bool enabled)
+{
+    view->setInteractive(enabled);
+}
+
+void MainWindow::setPageIsolated(bool isolated)
+{
+    view->setPageIsolated(isolated);
+}
+
+void MainWindow::setAllowedSites(const QString &sitesJson)
+{
+    view->setAllowedSites(sitesJson);
+}
+
+qint64 MainWindow::msSinceInput()
+{
+    return view->msSinceInput();
+}
+
+quint64 MainWindow::blockedTapCount()
+{
+    return view->blockedTapCount();
+}
+
+void MainWindow::resetSession()
+{
+    view->resetSession();
+}
+
 #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
 void MainWindow::playVideo(const QString &uri, const QVariantMap &options)
 {

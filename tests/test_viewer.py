@@ -1,9 +1,12 @@
 import contextlib
+import datetime
 import errno
 import logging
 import os
 import socket
+import tempfile
 from collections.abc import Iterator
+from pathlib import Path
 from signal import SIGKILL, SIGTERM
 from time import monotonic, sleep
 from typing import Any
@@ -11,6 +14,7 @@ from unittest import mock
 
 import pytest
 import requests
+from django.utils import timezone
 
 import anthias_viewer as viewer
 from anthias_server.app.models import DURATION_S_MAX
@@ -46,6 +50,25 @@ def _listen_on(socket_path: Any) -> Any:
     listener.bind(str(socket_path))
     listener.listen(1)
     return listener
+
+
+@pytest.fixture
+def sock_dir() -> Iterator[Path]:
+    """A short directory for AF_UNIX socket paths.
+
+    ``sun_path`` holds at most 107 bytes, and pytest's ``tmp_path``
+    nests deep enough (base temp, ``popen-gwN`` under xdist, a 30-char
+    test name) to cross it when ``TMPDIR`` is itself long. ``connect()``
+    then fails with "AF_UNIX path too long", which the Wayland probe
+    deliberately reads as "can't tell, so ready", and the not-ready
+    assertions fail for reasons that have nothing to do with the code.
+    Rooted at ``/tmp`` rather than ``TMPDIR`` for the same reason: a
+    long ``TMPDIR`` alone can use up the budget.
+    """
+    short_root = '/tmp'  # NOSONAR: short scratch dir, removed on exit
+    base = short_root if os.path.isdir(short_root) else None
+    with tempfile.TemporaryDirectory(prefix='wl', dir=base) as path:
+        yield Path(path)
 
 
 @contextlib.contextmanager
@@ -208,6 +231,83 @@ def test_setup_respawns_webview_when_busget_finds_name_gone(
     assert viewer_fixtures.m_loadb.call_count == 2
     assert viewer_fixtures.m_loadb.call_args_list[1] == mock.call()
     assert viewer_fixtures.u.browser_bus is proxy
+
+
+def test_setup_logs_how_the_webview_died_before_busget(
+    viewer_fixtures: _ViewerFixtures,
+) -> None:
+    """A death between handshake and bus.get surfaces only as a D-Bus
+    ServiceUnknown/NoReply. The respawn warning must carry the dead
+    process's exit status and output tail, or the cause is lost with
+    the process (Sentry ANTHIAS-3)."""
+    gone = RuntimeError(
+        'GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: The '
+        'name anthias.viewer was not provided by any .service files'
+    )
+    no_reply = RuntimeError(
+        'GDBus.Error:org.freedesktop.DBus.Error.NoReply: Message '
+        'recipient disconnected from message bus without replying'
+    )
+    fake_bus = mock.Mock()
+    fake_bus.get.side_effect = [gone, no_reply]
+    dead_browser = mock.Mock(name='dead_browser')
+    dead_browser.is_alive.return_value = False
+    dead_browser.process.exit_code = -6
+    output = viewer_fixtures.u._BoundedWebviewOutput()
+    output('This plugin does not support createPlatformOpenGLContext!\n')
+
+    viewer_fixtures.p_loadb.start()
+    try:
+        with (
+            mock.patch('pydbus.SessionBus', mock.Mock(return_value=fake_bus)),
+            mock.patch.object(viewer_fixtures.u, 'browser', dead_browser),
+            mock.patch.object(viewer_fixtures.u, '_webview_output', output),
+            mock.patch.object(viewer_fixtures.u.logger, 'warning') as warn,
+            pytest.raises(RuntimeError, match='NoReply'),
+        ):
+            viewer_fixtures.u.setup()
+    finally:
+        viewer_fixtures.p_loadb.stop()
+
+    messages = [c.args[0] % c.args[1:] for c in warn.call_args_list]
+    assert len(messages) == 2
+    for message in messages:
+        assert 'killed by SIGABRT (-6)' in message
+        assert 'createPlatformOpenGLContext' in message
+    assert messages[1].startswith('Respawned AnthiasViewer also died')
+
+
+def test_describe_dead_webview_tail_is_bounded(
+    viewer_fixtures: _ViewerFixtures,
+) -> None:
+    u = viewer_fixtures.u
+    output = u._BoundedWebviewOutput()
+    output('x' * 10_000 + 'FATAL\n')
+    live = mock.Mock()
+    live.is_alive.return_value = True
+    with (
+        mock.patch.object(u, 'browser', live),
+        mock.patch.object(u, '_webview_output', output),
+        mock.patch.object(u, 'sleep'),
+    ):
+        described = u._describe_dead_webview()
+    assert described.startswith('process still running; output tail: ')
+    assert described.endswith('FATAL')
+    assert len(described) < u.WEBVIEW_DEATH_TAIL_CHARS + 100
+
+
+def test_describe_dead_webview_never_raises(
+    viewer_fixtures: _ViewerFixtures,
+) -> None:
+    u = viewer_fixtures.u
+    broken = mock.Mock()
+    broken.is_alive.side_effect = OSError('reaped')
+    with mock.patch.object(u, 'browser', broken):
+        assert u._describe_dead_webview().startswith(
+            'webview state unavailable'
+        )
+    with mock.patch.object(u, 'browser', None):
+        assert u._describe_dead_webview() == 'no webview process recorded'
 
 
 def test_setup_reraises_unrelated_busget_error(
@@ -384,6 +484,50 @@ def test_spawn_webview_once_stays_quiet_when_the_teardown_works(
         viewer_fixtures.p_sleep.stop()
         viewer_fixtures.p_cmd.stop()
     assert 'outlasted an attempted SIGKILL' not in str(excinfo.value)
+
+
+def test_spawn_webview_once_quotes_output_on_timeout(
+    viewer_fixtures: _ViewerFixtures,
+) -> None:
+    """A webview that never handshakes must say where Qt stopped.
+
+    Sentry ANTHIAS-F, 1C, 1W and 4V are all handshake timeouts, and
+    the message carried nothing but the timeout, so a stall in platform
+    init and a hang in WebEngine startup were indistinguishable.
+    """
+    browser_proc = viewer_fixtures.m_cmd.return_value.return_value
+    browser_proc.is_alive.side_effect = lambda: (
+        not browser_proc.terminate.called
+    )
+    _capture_out_sink(
+        viewer_fixtures,
+        browser_proc,
+        seed='qt.qpa.wayland: waiting for compositor\n',
+    )
+    viewer_fixtures.p_cmd.start()
+    viewer_fixtures.p_sleep.start()
+    try:
+        with (
+            mock.patch.object(viewer, 'BROWSER_TERMINATE_GRACE_SECONDS', 0),
+            pytest.raises(viewer_fixtures.u.WebviewLaunchError) as excinfo,
+        ):
+            viewer_fixtures.u._spawn_webview_once(0)
+    finally:
+        viewer_fixtures.p_sleep.stop()
+        viewer_fixtures.p_cmd.stop()
+    assert 'waiting for compositor' in str(excinfo.value)
+
+
+def test_webview_output_tail_names_silence_and_keeps_the_end() -> None:
+    assert viewer._webview_output_tail('') == 'it printed no output'
+    assert viewer._webview_output_tail('  \n') == 'it printed no output'
+    assert viewer._webview_output_tail('boom\n') == 'stdout: boom\n'
+    limit = viewer.WEBVIEW_TIMEOUT_TAIL_CHARS
+    long = 'x' * (limit * 3) + 'FATAL last line'
+    tail = viewer._webview_output_tail(long)
+    assert tail.endswith('FATAL last line')
+    assert tail.startswith('stdout tail: ...')
+    assert len(tail) == len('stdout tail: ...') + limit
 
 
 def test_spawn_webview_once_drains_output_before_reporting(
@@ -2169,7 +2313,13 @@ def test_displayable_remote_uri_consults_is_reachable() -> None:
         'skip_asset_check': False,
         'is_reachable': True,
     }
-    bad = {**ok, 'is_reachable': False}
+    # A *fresh* unreachable verdict is honoured. The timestamp matters
+    # now: see the staleness tests below.
+    bad = {
+        **ok,
+        'is_reachable': False,
+        'last_reachability_check': timezone.now(),
+    }
     assert viewer._asset_is_displayable(ok)
     assert not viewer._asset_is_displayable(bad)
 
@@ -2183,6 +2333,83 @@ def test_displayable_missing_is_reachable_defaults_to_displayable() -> None:
         'skip_asset_check': False,
     }
     assert viewer._asset_is_displayable(asset)
+
+
+# ---------------------------------------------------------------------------
+# Stale reachability verdicts (GH #3424)
+# ---------------------------------------------------------------------------
+#
+# Both paths that can clear is_reachable=False are celery tasks (the
+# beat sweep and the viewer-requested recheck). A celery container
+# that is down or crash-looping therefore freezes the field, and the
+# asset used to be skipped for the rest of the device's uptime even
+# once the network was long back. Fail open once the verdict is older
+# than the sweep could plausibly explain.
+
+
+def _unreachable_since(age_s: float) -> dict[str, object]:
+    return {
+        'asset_id': 'a',
+        'uri': 'http://example.com/x',  # NOSONAR
+        'skip_asset_check': False,
+        'is_reachable': False,
+        'last_reachability_check': timezone.now()
+        - datetime.timedelta(seconds=age_s),
+    }
+
+
+def test_displayable_recent_unreachable_verdict_is_honoured() -> None:
+    """Just inside the window: something is still probing, so the
+    verdict is current information and the asset stays skipped."""
+    age = viewer.REACHABILITY_STALE_AFTER_S - 60
+    assert not viewer._asset_is_displayable(_unreachable_since(age))
+
+
+def test_displayable_stale_unreachable_verdict_fails_open() -> None:
+    """Past the window, nothing has re-probed in three sweep
+    intervals. That says the checker stopped, not that the asset is
+    still down — so show it rather than skipping it forever."""
+    age = viewer.REACHABILITY_STALE_AFTER_S + 60
+    assert viewer._asset_is_displayable(_unreachable_since(age))
+
+
+def test_displayable_unreachable_with_no_timestamp_fails_open() -> None:
+    """A row that has never been probed carries no timestamp, so
+    there is no verdict to trust — same answer as a stale one."""
+    asset = _unreachable_since(0)
+    del asset['last_reachability_check']
+    assert viewer._asset_is_displayable(asset)
+
+
+def test_displayable_unreachable_with_none_timestamp_fails_open() -> None:
+    """``last_reachability_check`` is nullable in the model."""
+    asset = {**_unreachable_since(0), 'last_reachability_check': None}
+    assert viewer._asset_is_displayable(asset)
+
+
+def test_displayable_unusable_timestamp_fails_open(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A naive datetime can't be subtracted from an aware one. A
+    hand-crafted row must not be able to take the screen down."""
+    asset = {
+        **_unreachable_since(0),
+        'last_reachability_check': datetime.datetime(2020, 1, 1),
+    }
+    with caplog.at_level(logging.WARNING):
+        assert viewer._asset_is_displayable(asset)
+    assert 'Unusable last_reachability_check' in caplog.text
+
+
+def test_displayable_stale_verdict_does_not_override_local_file() -> None:
+    """Staleness only governs the remote-URI branch. A local file that
+    is genuinely missing is still not displayable, however old the
+    row's reachability timestamp is."""
+    asset = {
+        **_unreachable_since(viewer.REACHABILITY_STALE_AFTER_S + 60),
+        'uri': '/data/anthias_assets/definitely-not-here.jpg',
+    }
+    assert not viewer._asset_is_displayable(asset)
 
 
 # ---------------------------------------------------------------------------
@@ -2278,6 +2505,9 @@ def test_asset_loop_rechecks_unreachable_remote_asset() -> None:
         'duration': 10,
         'skip_asset_check': False,
         'is_reachable': False,
+        # Fresh verdict: a stale one fails open and takes the display
+        # path instead of the skip path (GH #3424).
+        'last_reachability_check': timezone.now(),
     }
     skip_event = mock.Mock()
     skip_event.wait.return_value = False
@@ -2456,8 +2686,20 @@ def test_skip_when_current_asset_deleted() -> None:
     skip_event.set.assert_called_once()
 
 
-def test_skip_when_current_asset_deactivated() -> None:
+@pytest.fixture
+def restore_skip_deactivated_asset() -> Iterator[None]:
+    original = settings['skip_deactivated_asset']
+    try:
+        yield
+    finally:
+        settings['skip_deactivated_asset'] = original
+
+
+def test_skip_when_current_asset_deactivated(
+    restore_skip_deactivated_asset: None,
+) -> None:
     """Toggling is_enabled off on the displayed asset must skip."""
+    settings['skip_deactivated_asset'] = True
     scheduler = mock.Mock()
     scheduler.current_asset_id = 'asset-1'
     skip_event = mock.Mock()
@@ -2469,6 +2711,49 @@ def test_skip_when_current_asset_deactivated() -> None:
         mock.patch('anthias_viewer.Asset.objects.filter') as objects_filter,
     ):
         objects_filter.return_value.first.return_value = inactive_asset
+        viewer._skip_if_current_asset_inactive()
+    skip_event.set.assert_called_once()
+
+
+def test_no_skip_when_deactivated_and_setting_off(
+    restore_skip_deactivated_asset: None,
+) -> None:
+    """With skip_deactivated_asset off, an asset removed from the
+    playlist mid-rotation finishes what it started — the pre-#2430
+    behaviour operators asked to keep. The playlist itself is still
+    rebuilt by get_next_asset(), so it won't come round again."""
+    settings['skip_deactivated_asset'] = False
+    scheduler = mock.Mock()
+    scheduler.current_asset_id = 'asset-1'
+    skip_event = mock.Mock()
+    inactive_asset = mock.Mock()
+    inactive_asset.is_active.return_value = False
+    with (
+        mock.patch.object(viewer, 'scheduler', scheduler),
+        mock.patch('anthias_viewer.get_skip_event', return_value=skip_event),
+        mock.patch('anthias_viewer.Asset.objects.filter') as objects_filter,
+    ):
+        objects_filter.return_value.first.return_value = inactive_asset
+        viewer._skip_if_current_asset_inactive()
+    skip_event.set.assert_not_called()
+
+
+def test_skip_when_deleted_even_with_setting_off(
+    restore_skip_deactivated_asset: None,
+) -> None:
+    """skip_deactivated_asset only governs *deactivation*. A deleted
+    asset has had its file unlinked alongside the row, so it always
+    comes off the screen immediately."""
+    settings['skip_deactivated_asset'] = False
+    scheduler = mock.Mock()
+    scheduler.current_asset_id = 'gone'
+    skip_event = mock.Mock()
+    with (
+        mock.patch.object(viewer, 'scheduler', scheduler),
+        mock.patch('anthias_viewer.get_skip_event', return_value=skip_event),
+        mock.patch('anthias_viewer.Asset.objects.filter') as objects_filter,
+    ):
+        objects_filter.return_value.first.return_value = None
         viewer._skip_if_current_asset_inactive()
     skip_event.set.assert_called_once()
 
@@ -3862,29 +4147,29 @@ class TestWaitForWaylandSocket:
         slept.assert_not_called()
 
     def test_returns_immediately_when_socket_listening(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+        self, monkeypatch: pytest.MonkeyPatch, sock_dir: Path
     ) -> None:
         # cage up and accepting: the probe connects on the first try and
         # the spawn proceeds without a single sleep.
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(sock_dir))
         monkeypatch.setenv('WAYLAND_DISPLAY', 'wayland-1')
-        with _listening_unix_socket(tmp_path / 'wayland-1'):
+        with _listening_unix_socket(sock_dir / 'wayland-1'):
             slept = mock.Mock()
             monkeypatch.setattr(viewer, 'sleep', slept)
             viewer._wait_for_wayland_socket(monotonic() + 5)
         slept.assert_not_called()
 
     def test_waits_out_a_stale_socket_then_proceeds(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+        self, monkeypatch: pytest.MonkeyPatch, sock_dir: Path
     ) -> None:
         """Sentry ANTHIAS-1W: cage dies and leaves its socket inode
         behind. connect() is REFUSED (not ENOENT), so the old
         os.path.exists gate returned at once and every inline retry
         burned in ~13s against a compositor that was seconds from
         coming back. The wait must ride it out until cage rebinds."""
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(sock_dir))
         monkeypatch.setenv('WAYLAND_DISPLAY', 'wayland-1')
-        socket_path = tmp_path / 'wayland-1'
+        socket_path = sock_dir / 'wayland-1'
         # A stale inode: the path exists, nothing is listening on it.
         socket_path.write_text('')
         os.unlink(socket_path)
@@ -3917,7 +4202,7 @@ class TestWaitForWaylandSocket:
         assert calls['n'] == 3
 
     def test_probe_reports_ready_on_an_error_it_cannot_read(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+        self, monkeypatch: pytest.MonkeyPatch, sock_dir: Path
     ) -> None:
         # Conservative by design: only ECONNREFUSED/ENOENT mean "not
         # ready". Anything else is a verdict we can't reach (e.g. a
@@ -3928,28 +4213,28 @@ class TestWaitForWaylandSocket:
             raise PermissionError(errno.EACCES, 'Permission denied')
 
         monkeypatch.setattr(socket.socket, 'connect', refuse_with_eacces)
-        assert viewer._wayland_socket_ready(str(tmp_path / 'guarded')) is True
+        assert viewer._wayland_socket_ready(str(sock_dir / 'guarded')) is True
 
     def test_probe_reports_not_ready_for_a_non_socket_path(
-        self, tmp_path: Any
+        self, sock_dir: Path
     ) -> None:
         # Linux answers ECONNREFUSED (not ENOTSOCK) for a regular file
         # at the socket path, so it is waited out exactly like a stale
         # socket. Pinned because the conservative branch above reads as
         # if a plain file would land there, and it does not.
-        plain = tmp_path / 'not-a-socket'
+        plain = sock_dir / 'not-a-socket'
         plain.write_text('')
         assert viewer._wayland_socket_ready(str(plain)) is False
 
     def test_probe_reports_not_ready_when_path_absent(
-        self, tmp_path: Any
+        self, sock_dir: Path
     ) -> None:
-        assert viewer._wayland_socket_ready(str(tmp_path / 'nope')) is False
+        assert viewer._wayland_socket_ready(str(sock_dir / 'nope')) is False
 
     def test_fires_via_env_not_board_helper(
         self,
         monkeypatch: pytest.MonkeyPatch,
-        tmp_path: Any,
+        sock_dir: Path,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
         # The wait is decoupled from _is_wayland_board(): even a board the
@@ -3961,7 +4246,7 @@ class TestWaitForWaylandSocket:
         monkeypatch.delenv('QT_QPA_PLATFORM', raising=False)
         monkeypatch.setenv('DEVICE_TYPE', 'pi5')
         assert viewer._is_wayland_board() is False
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(sock_dir))
         monkeypatch.setenv('WAYLAND_DISPLAY', 'wayland-1')
         monkeypatch.setattr(viewer, 'sleep', lambda _s: None)
         with caplog.at_level(logging.WARNING):
@@ -3975,11 +4260,11 @@ class TestWaitForWaylandSocket:
         )
 
     def test_waits_then_proceeds_when_socket_appears(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+        self, monkeypatch: pytest.MonkeyPatch, sock_dir: Path
     ) -> None:
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(sock_dir))
         monkeypatch.setenv('WAYLAND_DISPLAY', 'wayland-1')
-        socket_path = tmp_path / 'wayland-1'
+        socket_path = sock_dir / 'wayland-1'
 
         # The socket shows up after the second poll.
         calls = {'n': 0}
@@ -4001,17 +4286,17 @@ class TestWaitForWaylandSocket:
         assert calls['n'] >= 2
 
     def test_bounded_when_socket_never_appears(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+        self, monkeypatch: pytest.MonkeyPatch, sock_dir: Path
     ) -> None:
         # A dead compositor must not hang the asset_loop thread — once
         # the shared deadline passes the wait falls through and lets the
         # spawn fail the normal way.
-        monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+        monkeypatch.setenv('XDG_RUNTIME_DIR', str(sock_dir))
         monkeypatch.setenv('WAYLAND_DISPLAY', 'wayland-1')
         monkeypatch.setattr(viewer, 'sleep', lambda _s: None)
         # Deadline already in the past → returns at once, no hang.
         viewer._wait_for_wayland_socket(monotonic() - 1)
-        assert not (tmp_path / 'wayland-1').exists()
+        assert not (sock_dir / 'wayland-1').exists()
 
     def test_skips_when_runtime_dir_missing(
         self, monkeypatch: pytest.MonkeyPatch
@@ -5101,6 +5386,8 @@ class TestWaitForDbSchema:
             mock.patch.object(viewer, 'view_image'),
             mock.patch.object(viewer, 'view_webpage'),
             mock.patch.object(viewer, 'sleep'),
+            mock.patch.object(viewer, '_hold_boot_splash'),
+            mock.patch.object(viewer, '_wifi_setup_watch_loop'),
             mock.patch.object(viewer, 'start_loop'),
             mock.patch.object(
                 viewer,

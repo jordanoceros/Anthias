@@ -2,7 +2,7 @@ import json
 import re
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 from django.db import models
 from django.utils import timezone
@@ -194,6 +194,177 @@ def clamp_refresh_interval(value: Any) -> int:
     return max(0, min(interval, REFRESH_INTERVAL_S_MAX))
 
 
+# Interactive (touch) webpage assets (SIRI-2498). ``metadata['interactive']``
+# lets a viewer touch the page; once touched, rotation holds on the asset
+# until nobody has touched it for ``metadata['idle_timeout_s']`` seconds,
+# then the page's session is wiped and rotation resumes. The floor keeps
+# a typo from resetting a kiosk mid-tap; the ceiling is a typo guard (an
+# hour of idle is already "never resets" for a kiosk). Mirrored by the
+# viewer, which clamps on read.
+IDLE_TIMEOUT_S_DEFAULT = 60
+IDLE_TIMEOUT_S_MIN = 5
+IDLE_TIMEOUT_S_MAX = 3600
+
+
+def clamp_idle_timeout(value: Any) -> int:
+    """Coerce ``metadata['idle_timeout_s']`` to an int in
+    ``[IDLE_TIMEOUT_S_MIN, IDLE_TIMEOUT_S_MAX]``.
+
+    Unlike ``clamp_refresh_interval``, garbage (or a missing key) falls
+    back to ``IDLE_TIMEOUT_S_DEFAULT`` rather than 0: there is no "off"
+    value for an idle reset, and 0 would reset the page the instant the
+    user lifts their finger.
+    """
+    if isinstance(value, bool):
+        return IDLE_TIMEOUT_S_DEFAULT
+    try:
+        timeout = int(value)
+    except (TypeError, ValueError):
+        return IDLE_TIMEOUT_S_DEFAULT
+    return max(IDLE_TIMEOUT_S_MIN, min(timeout, IDLE_TIMEOUT_S_MAX))
+
+
+def is_interactive(metadata: Any) -> bool:
+    """True only for an explicit JSON ``true`` in
+    ``metadata['interactive']``. Strict on purpose: a truthy string such
+    as ``"false"`` in a hand-edited row must not open a screen to input.
+    """
+    return isinstance(metadata, dict) and metadata.get('interactive') is True
+
+
+# Extra sites an interactive page may navigate to, beyond its own
+# (``metadata['allowed_sites']``, SIRI-2498). Each entry is either a host
+# (``booking.example.com``), a host with every subdomain
+# (``*.example.com``, which also matches ``example.com`` itself) or a full
+# origin (``https://pay.example.com:8443``) to pin the scheme and port.
+# Hosts match over http and https on any port. The caps keep a pasted
+# blob from growing the row or the per-navigation check without bound.
+MAX_ALLOWED_SITES = 50
+MAX_ALLOWED_SITE_LEN = 260
+
+_HOST_LABEL_RE = re.compile(r'^(?!-)[a-z0-9-]{1,63}(?<!-)$')
+
+
+def _valid_host(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    return all(_HOST_LABEL_RE.match(label) for label in host.split('.'))
+
+
+def normalize_allowed_site(value: Any) -> str | None:
+    """Canonical form of one allow-list entry, or ``None`` if invalid.
+
+    Lower-cased; a full origin keeps only ``scheme://host[:port]`` (any
+    path is dropped) and only http/https; a host may carry a leading
+    ``*.``. IPv4 addresses pass as hosts. IPv6 literals and anything with
+    credentials, spaces or other punctuation are rejected.
+    """
+    if not isinstance(value, str):
+        return None
+    entry = value.strip().lower()
+    if not entry or len(entry) > MAX_ALLOWED_SITE_LEN:
+        return None
+    if '://' in entry:
+        from urllib.parse import urlsplit
+
+        try:
+            parts = urlsplit(entry)
+            port = parts.port
+        except ValueError:
+            return None
+        host = parts.hostname or ''
+        if (
+            parts.scheme not in ('http', 'https')
+            or parts.username
+            or parts.password
+            or not _valid_host(host)
+        ):
+            return None
+        return f'{parts.scheme}://{host}' + (
+            f':{port}' if port is not None else ''
+        )
+    wildcard = entry.startswith('*.')
+    host = entry[2:] if wildcard else entry
+    if not _valid_host(host):
+        return None
+    return f'*.{host}' if wildcard else host
+
+
+def normalize_allowed_sites(value: Any) -> list[str]:
+    """Sanitise ``metadata['allowed_sites']`` on read: keep valid entries
+    in their canonical form, drop the rest and duplicates, cap the count.
+    A non-list (legacy / hand-edited row) reads as no extra sites."""
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for item in value:
+        entry = normalize_allowed_site(item)
+        if entry and entry not in out:
+            out.append(entry)
+        if len(out) >= MAX_ALLOWED_SITES:
+            break
+    return out
+
+
+def validate_allowed_sites(value: Any) -> tuple[list[str], list[str]]:
+    """Strict write-side check for the v2 API: the canonical entries and
+    the raw entries that were rejected (empty when all are valid)."""
+    if not isinstance(value, list):
+        return [], ['must be a list of strings']
+    if len(value) > MAX_ALLOWED_SITES:
+        return [], [f'at most {MAX_ALLOWED_SITES} entries']
+    good: list[str] = []
+    bad: list[str] = []
+    for item in value:
+        entry = normalize_allowed_site(item)
+        if entry is None:
+            bad.append(str(item))
+        elif entry not in good:
+            good.append(entry)
+    return good, bad
+
+
+def parse_allowed_sites_lines(text: str) -> list[str]:
+    """Form side: one entry per line (commas also separate), invalid
+    entries dropped, like the custom-headers textarea. Spaces don't
+    separate: a line like ``not valid`` must not yield the host ``not``."""
+    return normalize_allowed_sites(re.split(r'[\r\n,]+', text or ''))
+
+
+def can_be_touch_home(asset: 'Asset') -> bool:
+    """Only an interactive web page asset can be the touch home asset."""
+    return 'web' in (asset.mimetype or '') and is_interactive(asset.metadata)
+
+
+def set_touch_home(asset: 'Asset', value: bool) -> None:
+    """Make ``asset`` the touch home asset (or stop it being one).
+
+    Clears whichever asset held it before in the same transaction, so the
+    ``single_touch_home_asset`` constraint is never hit. Turning it on for
+    an asset that can't be home (not an interactive web page) is a no-op
+    that leaves it off.
+    """
+    from django.db import IntegrityError, transaction
+
+    value = bool(value) and can_be_touch_home(asset)
+    # Two moves at once can each clear the old home and then both set
+    # their own row; the constraint fails the loser. Retry it: by then
+    # the winner's row is visible and gets cleared like any other.
+    for attempt in range(3):
+        try:
+            with transaction.atomic():
+                if value:
+                    Asset.objects.filter(touch_home=True).exclude(
+                        pk=asset.pk
+                    ).update(touch_home=False)
+                Asset.objects.filter(pk=asset.pk).update(touch_home=value)
+            break
+        except IntegrityError:
+            if attempt == 2:
+                raise
+    asset.touch_home = value
+
+
 def generate_asset_id() -> str:
     return uuid.uuid4().hex
 
@@ -240,12 +411,37 @@ class Asset(models.Model):
     # None) so callers can ``asset.metadata['k'] = v`` without an
     # ``or {}`` guard.
     metadata = models.JSONField(default=dict, blank=True)
+    # Touch to start (SIRI-2498): a touch on any other asset jumps to this
+    # one. Only an interactive web page asset can be it, and at most one
+    # asset can be it at a time (``single_touch_home_asset``). Always set
+    # it through :func:`set_touch_home`, which clears the previous one in
+    # the same transaction. A column (not a ``metadata`` key) so the
+    # database itself enforces "only one".
+    touch_home = models.BooleanField(default=False)
 
     class Meta:
         db_table = 'assets'
+        constraints: ClassVar = [
+            models.UniqueConstraint(
+                fields=['touch_home'],
+                condition=models.Q(touch_home=True),
+                name='single_touch_home_asset',
+            ),
+        ]
 
     def __str__(self) -> str:
         return str(self.name)
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        # Any save path (the admin, a form, a script) that turns the
+        # touch home asset into something that can't be home drops the
+        # role, so it never lingers on an image or a non-interactive page.
+        if self.touch_home and not can_be_touch_home(self):
+            self.touch_home = False
+            update_fields = kwargs.get('update_fields')
+            if update_fields is not None:
+                kwargs['update_fields'] = {*update_fields, 'touch_home'}
+        super().save(*args, **kwargs)
 
     def get_play_days(self) -> list[int]:
         """Parse play_days into a sorted, deduped list of ints 1-7.
@@ -326,3 +522,86 @@ class Asset(models.Model):
             yesterday = weekday - 1 if weekday > 1 else 7
             return yesterday in days
         return False
+
+
+class ApiToken(models.Model):
+    """A revocable bearer credential for the REST API.
+
+    Only a SHA-256 digest of the token is stored, plus a short
+    non-secret ``prefix`` so the operator can tell tokens apart in the
+    settings UI. The plaintext is shown once, at creation time, and
+    cannot be recovered afterwards. A fast digest (rather than a
+    password hasher) is the right tool here: the token carries 256
+    bits of randomness, so there is nothing to brute-force, and a
+    keyed lookup on ``token_hash`` keeps per-request auth O(1) on an
+    SBC.
+
+    See :mod:`anthias_server.lib.api_tokens` for issuing, verifying
+    and revoking tokens.
+    """
+
+    name = models.CharField(max_length=100)
+    prefix = models.CharField(max_length=16)
+    token_hash = models.CharField(max_length=64, unique=True)
+    user = models.ForeignKey(
+        'auth.User',
+        on_delete=models.CASCADE,
+        related_name='api_tokens',
+    )
+    created_at = models.DateTimeField(default=timezone.now)
+    last_used_at = models.DateTimeField(blank=True, null=True)
+    revoked_at = models.DateTimeField(blank=True, null=True)
+
+    class Meta:
+        db_table = 'api_tokens'
+        ordering = ('-created_at', '-id')
+
+    def __str__(self) -> str:
+        return f'{self.name} ({self.prefix}…)'
+
+    @property
+    def is_revoked(self) -> bool:
+        return self.revoked_at is not None
+
+
+class ManagementController(models.Model):
+    """The controller this screen has joined (multi-screen mode).
+
+    Created when the controller accepts a join. ``url`` and
+    ``fingerprint`` come from the join information the operator pasted
+    (the fingerprint is the controller's pinned node certificate). The
+    controller authenticates with ``token``, an ordinary hashed API
+    token, so revoking that token from the API-tokens list ends
+    management too: the screen counts as managed only while the token
+    is active. See :mod:`anthias_server.lib.management`.
+    """
+
+    name = models.CharField(max_length=80)
+    url = models.CharField(max_length=300)
+    fingerprint = models.CharField(max_length=64)
+    token = models.OneToOneField(
+        ApiToken,
+        on_delete=models.CASCADE,
+        related_name='management_controller',
+    )
+    paired_at = models.DateTimeField(default=timezone.now)
+    # False while the join request waits for the operator to approve
+    # it on the controller; True once the controller has delivered this
+    # screen's client certificate (see lib.management.install_approval).
+    approved = models.BooleanField(default=False)
+    request_id = models.CharField(max_length=64, blank=True, default='')
+    # What the controller shows next to this request (see
+    # lib.pki.check_code), computed here from the join information.
+    check_code = models.CharField(max_length=20, blank=True, default='')
+    # SHA-256 of the controller's public key (SubjectPublicKeyInfo DER;
+    # lib.pki.spki_sha256), from the node certificate that hashes to
+    # ``fingerprint``. On top of its CA, an m2m caller must present a
+    # certificate for this key (lib.management.m2m_caller_allowed).
+    controller_spki = models.CharField(max_length=64, blank=True, default='')
+
+    class Meta:
+        db_table = 'management_controllers'
+        ordering = ('-paired_at', '-id')
+
+    def __str__(self) -> str:
+        return self.name

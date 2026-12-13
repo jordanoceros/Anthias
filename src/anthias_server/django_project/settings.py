@@ -10,19 +10,24 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 
 import asyncio
 import configparser
+import hashlib
 import logging
 import math
 import platform
 import secrets
 import socket
 import sys
+import threading
+import time
 import zoneinfo
 from collections.abc import Iterator
 from os import getenv
 from pathlib import Path
 from typing import Any
 
+import redis.backoff
 import redis.exceptions
+import redis.retry
 import sentry_sdk
 from sentry_sdk.integrations.logging import ignore_logger
 from sentry_sdk.types import Event, Hint
@@ -79,15 +84,34 @@ IS_TEST = ENVIRONMENT == 'test' or _running_under_pytest
 # setting SENTRY_DSN, or disable it entirely by setting it to an
 # empty string (sentry_sdk treats a falsy DSN as "don't send").
 #
-# Test runs default to the empty DSN: the unit suite is built to run
-# with no external network dependencies (conftest.py force-mocks
-# Redis for the same reason), and exceptions raised on purpose by
-# failing tests must not land in the production Sentry project. An
-# explicit SENTRY_DSN still wins so the integration stack can opt in
-# deliberately.
+# Test AND development runs default to the empty DSN. The unit suite
+# is built to run with no external network dependencies (conftest.py
+# force-mocks Redis for the same reason), and exceptions raised on
+# purpose — by a failing test, or by a developer halfway through a
+# feature — must not land in the production Sentry project.
+#
+# Tagging the event `environment=development` is not sufficient on its
+# own. The tag sorts events once they have arrived, but they are
+# counted against the organisation's error quota on the way in, where
+# they compete with the fleet reports the project exists to collect.
+# A half-written branch can be far noisier than any real device, and
+# the events are not actionable for anyone but their author, who has
+# the traceback in their own terminal already.
+#
+# The same goes for an operator who opted out of analytics in
+# anthias.conf. `analytics_opt_out` is the one switch for everything
+# that reports home: GA telemetry (lib/telemetry.py), this, and Sentry
+# in the anthias-wifi-connect container, which upgrade_containers.sh
+# renders from the same key (bin/analytics_opt_out.sh).
+#
+# An explicit SENTRY_DSN still wins, so the integration stack — and a
+# developer who genuinely wants to exercise the reporting path, or an
+# operator reporting to their own Sentry — can opt in deliberately.
 _default_sentry_dsn = (
     ''
     if IS_TEST
+    or ENVIRONMENT == 'development'
+    or device_settings['analytics_opt_out']
     else (
         'https://da18c7bdab65c9adc4afcd311f5b6f09'
         '@o4511522371534848.ingest.us.sentry.io/4511522375794688'
@@ -146,6 +170,281 @@ def _is_late_soft_time_limit(exc: BaseException) -> bool:
         and cls.__module__.split('.')[0] in ('billiard', 'celery')
         and _raised_outside_anthias_code(exc)
     )
+
+
+# Per-issue event throttle.
+#
+# The project's Sentry quota is finite and is being spent faster than
+# it replenishes, which leaves the project blind for most of each
+# billing period: errors stop being accepted, and an issue's
+# ``lastSeen`` freezes at the day the allowance ran out. "It has not
+# recurred since" then means nothing, which is the part that hurts —
+# a regression lands and nothing records it.
+#
+# What spends the quota is not breadth but depth. A device stuck in a
+# retry loop repeats one error thousands of times while the rest of
+# the fleet contributes a handful each: the worst offender observed
+# in a fully recorded day was one board producing 1,761 of an issue's
+# 1,762 events, and the second was another board producing 1,063 of
+# 1,093. The first copy of that error is worth paying for and so is
+# knowing how many devices hit it; the thousandth copy from the same
+# board is what crowds out every other issue on the fleet.
+#
+# So each device counts occurrences per issue over a window and
+# keeps the 1st, 2nd, 4th, 8th, 16th, ..., dropping what falls
+# between two powers of two. A loop costs O(log n) events instead of
+# n — 1,761 becomes 11 — and the magnitude survives the thinning,
+# because each kept event carries its true running count in the
+# ``throttle.occurrence`` tag. Every device still reports every
+# distinct issue it hits, so no issue can be hidden by this; only
+# repetition of one already reported is.
+#
+# The counter lives in redis so it outlasts the container (see
+# ``_shared_occurrence``), with the process-local dict below as the
+# fallback for when redis cannot answer.
+#
+# The window has to outlast the loop for that O(log n) to hold, which
+# is why it is a day and not an hour. The counter restarts with every
+# new window, so a window shorter than the burst charges the full
+# 1 + log2(rate) again on each turn: the 1,761-event board above ran
+# at ~70/hour for ~25 hours, which an hour-long window bills at 7
+# events an hour — about 175, not 11. One day covers every burst
+# observed in the fleet, and the budget it has to fit inside is
+# 5,000 errors a month (~167/day) for *all* devices together, so the
+# difference between 11 and 175 is the difference between fitting and
+# spending the month's allowance from a single board.
+#
+# Longer would thin harder still, but a window is also how quickly a
+# recurrence becomes visible again after a fix ships: a day means a
+# device that still has the bug tomorrow says so tomorrow.
+_SENTRY_THROTTLE_WINDOW_SECONDS = 86400
+# Bounds the bookkeeping on a long-lived process. A process producing
+# more than this many *distinct* issues within one window has larger
+# problems than its quota, and the overflow path only forgets windows,
+# which can let more events through but never fewer.
+_SENTRY_THROTTLE_MAX_KEYS = 512
+
+_sentry_throttle_lock = threading.Lock()
+# key -> (window started at, occurrences counted in that window)
+_sentry_throttle_state: dict[tuple[str, ...], tuple[float, int]] = {}
+
+
+def _throttle_key(event: Event, hint: Hint) -> tuple[str, ...] | None:
+    """A stand-in for the Sentry issue this event will group into.
+
+    Sentry fingerprints server-side and the SDK cannot ask it, so this
+    approximates the grouping with what grouping itself keys on: the
+    exception type plus the innermost Anthias frame (falling back to
+    the innermost frame of any kind when our code appears nowhere), or
+    for a logging-integration event the logger and the *unformatted*
+    message template. Using the template is what keeps "Timed out
+    waiting for UP message from <ForkPoolWorker-26>" and the same line
+    for worker 27 a single key rather than one per worker.
+
+    Returns ``None`` when neither shape fits, which leaves the event
+    unthrottled: a key coarse enough to merge unrelated issues could
+    drop a report that has no duplicate anywhere, and this filter must
+    never be the reason a real bug goes unseen.
+    """
+    exc_info = hint.get('exc_info')
+    if exc_info:
+        exc_type, _, tb = exc_info
+        innermost = ''
+        anthias_frame = ''
+        while tb is not None:
+            module = tb.tb_frame.f_globals.get('__name__', '')
+            innermost = f'{module}:{tb.tb_frame.f_code.co_name}'
+            # Prefer the innermost frame of *ours*: the third-party
+            # frames below it (django's cursor plumbing, redis' socket
+            # read) are shared by otherwise unrelated failures.
+            if module.startswith('anthias_'):
+                anthias_frame = innermost
+            tb = tb.tb_next
+        return (
+            'exc',
+            exc_type.__module__,
+            exc_type.__qualname__,
+            anthias_frame or innermost,
+        )
+    record = hint.get('log_record')
+    if record is not None:
+        return ('log', record.name, str(record.msg)[:200])
+    return None
+
+
+def _evict_throttle_keys(now: float) -> None:
+    """Expired windows first, then the oldest, until back under the cap.
+
+    The caller holds ``_sentry_throttle_lock``.
+    """
+    for key, (window_start, _) in list(_sentry_throttle_state.items()):
+        if now - window_start >= _SENTRY_THROTTLE_WINDOW_SECONDS:
+            del _sentry_throttle_state[key]
+    excess = len(_sentry_throttle_state) - _SENTRY_THROTTLE_MAX_KEYS
+    if excess <= 0:
+        return
+    by_age = sorted(
+        _sentry_throttle_state,
+        key=lambda key: _sentry_throttle_state[key][0],
+    )
+    for key in by_age[:excess]:
+        del _sentry_throttle_state[key]
+
+
+def _local_occurrence(key: tuple[str, ...]) -> int:
+    """``key``'s running count in this process's window.
+
+    The fallback for when redis cannot answer — see
+    ``_shared_occurrence`` for why that is not the normal path.
+    """
+    # Monotonic: a device that has never had a clock sync can step its
+    # wall clock by years the moment NTP lands, which would otherwise
+    # expire or freeze every window at once.
+    now = time.monotonic()
+    with _sentry_throttle_lock:
+        window_start, count = _sentry_throttle_state.get(key, (now, 0))
+        if now - window_start >= _SENTRY_THROTTLE_WINDOW_SECONDS:
+            window_start, count = now, 0
+        count += 1
+        _sentry_throttle_state[key] = (window_start, count)
+        if len(_sentry_throttle_state) > _SENTRY_THROTTLE_MAX_KEYS:
+            _evict_throttle_keys(now)
+    return count
+
+
+# Where the counters live.
+#
+# A process-local dict forgets everything when the process goes away,
+# and the issues that spend the most quota are exactly the ones that
+# end in the process going away. A board whose webview will not start
+# raises ``WebviewLaunchError`` out of the viewer's retry loop, the
+# container exits, and the restart comes back to an empty dict: every
+# restart pays full price for occurrence 1 and the powers-of-two
+# thinning never engages at all. In the last fully recorded window the
+# launch-failure issues (ANTHIAS-D / F / 1W / 1C / 4V) were an eighth
+# of everything accepted, from a handful of boards in that loop.
+#
+# Redis outlives those restarts — it is the broker, the channel layer
+# and the viewer's signalling bus, and the telemetry cooldown is kept
+# there for this same reason — so the count goes there and the window
+# becomes the key's TTL. That also makes the window per *device*
+# rather than per process, which is the unit the quota is really spent
+# in: server, celery and viewer looping on one issue now share a
+# budget instead of each being allowed their own.
+_SENTRY_THROTTLE_REDIS_PREFIX = 'sentry-throttle:'
+# before_send runs inline on whichever thread is reporting, so a sick
+# redis must not stall it: short leash on the socket, and a failure
+# parks redis for a cooldown rather than being retried per event.
+_SENTRY_THROTTLE_REDIS_TIMEOUT = 0.5
+_SENTRY_THROTTLE_REDIS_RETRY_AFTER = 60.0
+
+_sentry_throttle_redis: 'redis.Redis | None' = None
+_sentry_throttle_redis_blocked_until = 0.0
+
+
+def _throttle_redis() -> 'redis.Redis | None':
+    """The device's redis handle, or ``None`` while it looks unusable.
+
+    Built straight from ``redis.Redis`` rather than through
+    ``anthias_common.utils.connect_to_redis``: this module has to stay
+    import-light (importing anthias_common.utils here crashes
+    django-stubs' mypy plugin in CI's slim environment), and the
+    helper sets no timeouts, which this path cannot do without.
+    """
+    global _sentry_throttle_redis
+    if IS_TEST:
+        # The unit suite runs with no redis at all. conftest mocks the
+        # shared helper, which this deliberately does not go through,
+        # so opt out explicitly rather than connect to nothing.
+        return None
+    if time.monotonic() < _sentry_throttle_redis_blocked_until:
+        return None
+    if _sentry_throttle_redis is None:
+        _sentry_throttle_redis = redis.Redis(
+            host=getenv('REDIS_HOST', 'redis'),
+            port=6379,
+            db=0,
+            decode_responses=True,
+            socket_timeout=_SENTRY_THROTTLE_REDIS_TIMEOUT,
+            socket_connect_timeout=_SENTRY_THROTTLE_REDIS_TIMEOUT,
+            # redis-py retries a failed connection three times with
+            # backoff by default, which turns the half-second leash
+            # above into a ~4s stall on the reporting thread — long
+            # enough to matter inside a celery task's soft limit. One
+            # attempt is all this needs: the cooldown below is what
+            # handles a redis that stays down.
+            retry=redis.retry.Retry(redis.backoff.NoBackoff(), 0),
+        )
+    return _sentry_throttle_redis
+
+
+def _shared_occurrence(key: tuple[str, ...]) -> int | None:
+    """``key``'s running count in the device-wide window.
+
+    ``None`` means redis could not answer and the caller should fall
+    back to the in-process counter — a throttle must never be the
+    reason an event is lost, and a device whose redis is down is
+    already having a worse day than its quota.
+
+    ``SET NX EX`` before ``INCR``, pipelined into one round trip, so
+    the counter can never exist without a TTL. ``INCR`` then
+    ``EXPIRE`` would leave a key that never expires if the process
+    died between the two, silencing that issue on that device for
+    good; losing an increment instead costs one extra reported event.
+    """
+    global _sentry_throttle_redis_blocked_until
+    client = _throttle_redis()
+    if client is None:
+        return None
+    digest = hashlib.sha256(
+        '\0'.join(key).encode('utf-8', 'replace')
+    ).hexdigest()
+    try:
+        pipe = client.pipeline(transaction=False)
+        pipe.set(
+            _SENTRY_THROTTLE_REDIS_PREFIX + digest,
+            0,
+            nx=True,
+            ex=_SENTRY_THROTTLE_WINDOW_SECONDS,
+        )
+        pipe.incr(_SENTRY_THROTTLE_REDIS_PREFIX + digest)
+        count = pipe.execute()[-1]
+    except Exception:
+        # Deliberately not logged above debug: the logging integration
+        # would turn an ERROR raised here into another event, decided
+        # by this same function. Redis being unreachable is already
+        # filtered as expected noise further up.
+        _sentry_throttle_redis_blocked_until = (
+            time.monotonic() + _SENTRY_THROTTLE_REDIS_RETRY_AFTER
+        )
+        return None
+    return int(count)
+
+
+def _throttled(event: Event, hint: Hint) -> bool:
+    """Whether this event is a suppressed repeat; counts it either way.
+
+    Occurrences 1, 2, 4, 8, ... within the window survive; the ones in
+    between are dropped. A survivor past the first is tagged with the
+    running count, so the repetition the throttle removed is still
+    legible on the event that did get through.
+    """
+    key = _throttle_key(event, hint)
+    if key is None:
+        return False
+    count = _shared_occurrence(key)
+    if count is None:
+        count = _local_occurrence(key)
+    # ``n & (n - 1)`` is zero exactly on the powers of two.
+    if count & (count - 1):
+        return True
+    if count > 1:
+        tags = event.setdefault('tags', {})
+        # The protocol also allows a list of pairs; the SDK only ever
+        # builds the mapping, so skip the tag rather than guess.
+        if isinstance(tags, dict):
+            tags['throttle.occurrence'] = str(count)
+    return False
 
 
 def _sentry_before_send(event: Event, hint: Hint) -> Event | None:
@@ -207,8 +506,17 @@ def _sentry_before_send(event: Event, hint: Hint) -> Event | None:
         short by the disconnect — a broken pipe, not a truncated file.
         Same client-disconnect class as ``CancelledError`` above, but it
         surfaces as a bare ``RuntimeError``, so it's matched by message
-        text to avoid swallowing unrelated RuntimeErrors (Sentry
-        ANTHIAS-37).
+        text to avoid swallowing unrelated RuntimeErrors.
+
+        Note the message: uvicorn raises *shorter* when the body ends
+        early and *longer* when it overruns the header, and only the
+        first is the client-disconnect case described above. This rule
+        was originally credited with ANTHIAS-37, which is the *longer*
+        variant and so never matched it — a real overrun is a bug in
+        whatever produced the response, not noise, and must keep
+        reporting. ANTHIAS-37's own cause (a restore rewriting an asset
+        in place under a live ``FileResponse``) is fixed at the source
+        in ``backup_helper._extract_asset_atomically``.
       * ``SoftTimeLimitExceeded`` **with no Anthias frame anywhere in
         its traceback** — celery arms the soft-limit timer for the whole
         job, not just the task body, so a task that finishes a hair
@@ -224,6 +532,12 @@ def _sentry_before_send(event: Event, hint: Hint) -> Event | None:
         import celery — the viewer imports these settings and its image
         ships no celery. This one rule is applied to the head exception
         only rather than down the chain; see the comment at the check.
+
+    Anything that survives all of the above is a real report, and is
+    then passed through the repetition throttle (``_throttled``),
+    which thins one device's retry loop down to the powers of two so
+    a single looping board cannot spend the fleet's whole monthly
+    quota. That gate runs last, on log-only events too.
     """
     # Imported lazily — this runs only when an event is about to send,
     # well after Django is configured, and avoids an import cycle at
@@ -233,7 +547,7 @@ def _sentry_before_send(event: Event, hint: Hint) -> Event | None:
 
     exc_info = hint.get('exc_info')
     if not exc_info:
-        return event
+        return None if _throttled(event, hint) else event
     transient_redis = (
         redis.exceptions.ConnectionError,
         redis.exceptions.TimeoutError,
@@ -266,7 +580,11 @@ def _sentry_before_send(event: Event, hint: Hint) -> Event | None:
             or exc_cls.__module__.startswith('yt_dlp.')
         ):
             return None
-    return event
+    # The repetition throttle is the last gate deliberately: noise
+    # dropped above is not a report at all and must not spend a key's
+    # budget, or a loop of filtered redis blips would throttle the one
+    # real error raised alongside it.
+    return None if _throttled(event, hint) else event
 
 
 # celery's consumer, the embedded beat scheduler, and the redis
@@ -340,9 +658,10 @@ sentry_sdk.init(
     release=get_sentry_release(),
     # Request headers and user IPs are PII. Attach them only when the
     # operator hasn't opted out of analytics in anthias.conf — the
-    # same knob that gates GA telemetry (see lib/telemetry.py). Crash
-    # events themselves still flow; this gates only the PII
-    # enrichment. See
+    # same knob that gates GA telemetry (see lib/telemetry.py) and
+    # the default DSN above. With the default DSN an opt-out sends
+    # nothing at all; this still matters when SENTRY_DSN points at the
+    # operator's own project. See
     # https://docs.sentry.io/platforms/python/data-management/data-collected/
     send_default_pii=not device_settings['analytics_opt_out'],
 )
@@ -494,6 +813,7 @@ if getenv('ANTHIAS_SERVICE') != 'viewer':
         'drf_spectacular',
         'rest_framework',
         'anthias_server.api.apps.ApiConfig',
+        'anthias_server.controller.apps.ControllerConfig',
         'django.contrib.admin',
         'django.contrib.humanize',
         'django.contrib.sessions',
@@ -511,11 +831,19 @@ if getenv('ANTHIAS_SERVICE') != 'viewer':
 # closing bracket where S4502 actually raises its issue.
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # Multi-screen: on a managed screen's :8443 site, only its
+    # controller's (unrevoked) client certificate gets through. A no-op
+    # for every other request. See anthias_server/lib/management.py.
+    'anthias_server.lib.management.M2MClientCertMiddleware',
     # Fault-tolerant subclass of whitenoise's middleware: its startup
     # scan of STATIC_ROOT survives unreadable entries (a corrupted SD
     # card raising EUCLEAN bricked a device into a uvicorn crash-loop
     # — Sentry ANTHIAS-Y). See anthias_server/lib/whitenoise.py.
     'anthias_server.lib.whitenoise.ResilientWhiteNoiseMiddleware',
+    # Multi-screen: a managed screen's web interface (80/443) only
+    # shows "Managed by …" (and sign-in); its controller manages it.
+    # After WhiteNoise so that page still gets its stylesheets.
+    'anthias_server.lib.management.ManagedUILockdownMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     # Re-resolve + activate the operator-selected timezone per request
     # so a Settings change is live without a restart. After sessions so
@@ -819,8 +1147,16 @@ FILE_UPLOAD_MAX_MEMORY_SIZE = 26_214_400
 # deploy and flip request.is_secure() — secure-cookied sessions would
 # then drop on the next plain-HTTP request, and redirects would point
 # at https:// URLs that don't exist.
-if getenv('FORWARDED_ALLOW_IPS'):
+BEHIND_TLS_PROXY = bool(getenv('FORWARDED_ALLOW_IPS'))
+if BEHIND_TLS_PROXY:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    # Behind Caddy the UI is HTTPS-only (:80 redirects everything but
+    # /api/*), so the session and CSRF cookies never need to cross the
+    # LAN in clear text. Without the flag the browser sends them on the
+    # first http://screen/ request, before the redirect, where anyone
+    # sniffing the network can lift the session.
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
@@ -947,7 +1283,7 @@ APP_STORE_ALLOWED_HOST_SUFFIXES = [
 REST_FRAMEWORK = {
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'EXCEPTION_HANDLER': 'anthias_server.api.helpers.custom_exception_handler',
-    # Two auth paths for the JSON API.
+    # Three auth paths for the JSON API.
     #
     # Ordering matters: DRF tries authenticators in sequence and the
     # first one that recognises the request short-circuits the rest.
@@ -974,11 +1310,17 @@ REST_FRAMEWORK = {
     #     open" contract holds even for clients that happen to carry
     #     a session cookie or a malformed Authorization header.
     #
-    # New integrations should use the bearer-token path coming in a
-    # follow-up PR (UI-managed personal tokens, not
-    # username/password exchange).
+    #   * BearerTokenAuthentication — ``Authorization: Bearer
+    #     <token>`` against the hashed, revocable tokens the operator
+    #     manages on the settings page. The path new integrations
+    #     should use. Same ``auth_backend`` gate. Listed after Basic
+    #     so the ``WWW-Authenticate`` challenge on a 401 (DRF takes
+    #     it from the first class) stays ``Basic`` for existing
+    #     clients, and before Session so an explicit header still
+    #     beats an incidental cookie.
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'anthias_server.lib.auth.DeprecatedBasicAuthentication',
+        'anthias_server.lib.auth.BearerTokenAuthentication',
         'anthias_server.lib.auth.GatedSessionAuthentication',
     ],
 }

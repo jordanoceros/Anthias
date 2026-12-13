@@ -8,7 +8,7 @@
                     <img class="md:hidden h-7" src="{{ $logoMobile.RelPermalink }}" alt="Anthias" />
                     <img class="hidden md:block h-7" src="{{ $logoDesk.RelPermalink }}" alt="Anthias" />
                 </a>
-                <p class="text-white/40 text-sm mt-3 max-w-xs">Open source digital signage for Raspberry Pi and PC. Built by <a class="text-white/70 no-underline hover:text-white transition-colors" href="https://screenly.io" target="_blank" rel="noopener">Screenly</a>, the secure digital signage company.</p>
+                <p class="text-white/60 text-sm mt-3 max-w-xs">Open source digital signage for Raspberry Pi and PC. Built by <a class="text-white/80 underline underline-offset-2 hover:text-white transition-colors" href="https://screenly.io" target="_blank" rel="noopener">Screenly</a>, the secure digital signage company.</p>
             </div>
 
             <div class="flex flex-wrap gap-12 lg:gap-16">
@@ -18,6 +18,9 @@
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/features/">Features</a></li>
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/raspberry-pi-digital-signage/">Raspberry Pi Signage</a></li>
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/free-digital-signage-software/">Free Signage Software</a></li>
+                        <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/raspberry-pi-advertising-display/">Advertising Display</a></li>
+                        <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/raspberry-pi-info-screen/">Info Screen</a></li>
+                        <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/raspberry-pi-touchscreen-kiosk/">Touchscreen Kiosk</a></li>
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/yodeck-alternative/">Yodeck Alternative</a></li>
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/pisignage-alternative/">piSignage Alternative</a></li>
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/get-started/">Get Started</a></li>
@@ -32,23 +35,27 @@
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="https://forums.screenly.io" target="_blank" rel="noopener">Forum</a></li>
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/docs/">Docs</a></li>
                         <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/api/">API Reference</a></li>
-                        <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="https://trust.screenly.io/product/anthias/" target="_blank" rel="noopener">Trust Center</a></li>
+                        <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="/agents/">AI Agents</a></li>
+                        <li><a class="text-white/70 no-underline text-sm hover:text-white transition-colors" href="https://screenly-labs.trustctr.com/product/anthias/" target="_blank" rel="noopener">Trust Center</a></li>
                         <li><a class="inline-flex items-center gap-1.5 text-white/70 no-underline text-sm hover:text-white transition-colors" href="https://github.com/sponsors/Screenly" target="_blank" rel="noopener">{{ partial "icon.html" (dict "name" "heart" "size" "0.875rem" "class" "text-[#ea4aaa]") }}Sponsor</a></li>
                     </ul>
                 </div>
                 <div>
                     <h3 class="text-xs font-semibold uppercase tracking-wider text-white/50 mb-3">Social</h3>
                     <div class="flex gap-4">
-                        <a href="https://www.linkedin.com/company/screenly-inc/" target="_blank" rel="noopener" aria-label="LinkedIn" class="text-white/40 hover:text-white transition-colors">{{ partial "icon.html" (dict "name" "linkedin" "size" "1.25rem") }}</a>
-                        <a href="https://www.youtube.com/c/screenlydigitalsignage" target="_blank" rel="noopener" aria-label="YouTube" class="text-white/40 hover:text-white transition-colors">{{ partial "icon.html" (dict "name" "youtube" "size" "1.25rem") }}</a>
-                        <a href="https://github.com/Screenly" target="_blank" rel="noopener" aria-label="GitHub" class="text-white/40 hover:text-white transition-colors">{{ partial "icon.html" (dict "name" "github" "size" "1.25rem") }}</a>
+                        <a href="https://www.linkedin.com/company/screenly-inc/" target="_blank" rel="noopener" aria-label="LinkedIn" class="text-white/60 hover:text-white transition-colors">{{ partial "icon.html" (dict "name" "linkedin" "size" "1.25rem") }}</a>
+                        <a href="https://www.youtube.com/c/screenlydigitalsignage" target="_blank" rel="noopener" aria-label="YouTube" class="text-white/60 hover:text-white transition-colors">{{ partial "icon.html" (dict "name" "youtube" "size" "1.25rem") }}</a>
+                        <a href="https://github.com/Screenly" target="_blank" rel="noopener" aria-label="GitHub" class="text-white/60 hover:text-white transition-colors">{{ partial "icon.html" (dict "name" "github" "size" "1.25rem") }}</a>
                     </div>
                 </div>
             </div>
         </div>
 
-        <div class="text-white/30 border-t border-white/10 mt-12 pt-6 text-sm">
-            &copy; 2012&ndash;{{ now.Year }} Screenly, Inc.
+        <div class="text-white/60 border-t border-white/10 mt-12 pt-6 text-sm flex flex-wrap items-center justify-between gap-4">
+            <span>&copy; 2012&ndash;{{ now.Year }} Screenly, Inc.</span>
+            <a href="https://screenly-labs.trustctr.com/product/anthias/" target="_blank" rel="noopener" class="inline-flex opacity-80 hover:opacity-100 transition-opacity" aria-label="Anthias software bill of materials on sbomify">
+                <img src="https://sbomify.com/assets/images/logo/badge.svg" alt="sbomified" width="98" height="20" style="aspect-ratio: 98 / 20" loading="lazy" decoding="async" />
+            </a>
         </div>
     </div>
 </footer>

@@ -9,10 +9,16 @@ behaviour: under pytest the client has no DSN, builds no transport,
 and capture calls are dropped.
 """
 
+import json
+import logging
+import time
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, cast
 from unittest import mock
 
 import pytest
+import redis.exceptions
 import sentry_sdk
 from celery.exceptions import SoftTimeLimitExceeded
 from sentry_sdk.types import Event
@@ -74,6 +80,545 @@ def test_sentry_does_not_send_under_pytest() -> None:
     # capture_message returns the event id when an event is queued
     # for sending; None means the event was dropped client-side.
     assert sentry_sdk.capture_message('must not be sent') is None
+
+
+@pytest.fixture(autouse=True)
+def _reset_sentry_throttle() -> Iterator[None]:
+    """Clear the before_send repetition throttle around every test.
+
+    Its counters live at module scope in settings.py, so without this
+    a key counted by one test is still counted in the next, and an
+    "this event is kept" assertion starts failing on whichever test
+    happens to raise that exception type for the third time.
+    """
+    from anthias_server.django_project.settings import (
+        _sentry_throttle_state,
+    )
+
+    _sentry_throttle_state.clear()
+    yield
+    _sentry_throttle_state.clear()
+
+
+class TestBeforeSendRepetitionThrottle:
+    """One looping device must not spend the whole Sentry quota.
+
+    What exhausts the quota is depth rather than breadth: a single
+    board accounted for 1,761 of ANTHIAS-3H's 1,762 events, and
+    another for 1,063 of ANTHIAS-2D's 1,093, crowding out every other
+    issue for the rest of the billing period. before_send keeps the
+    powers of two within a day-long window per issue and drops what
+    falls between them, so a loop costs O(log n) events — the window
+    has to outlast the burst for that bound to hold, since the count
+    restarts with every new window.
+    """
+
+    @staticmethod
+    def _hint_for(exc: BaseException) -> dict[str, object]:
+        return {'exc_info': (type(exc), exc, None)}
+
+    @staticmethod
+    def _log_hint(template: str, *args: object) -> dict[str, object]:
+        return {
+            'log_record': logging.LogRecord(
+                name='celery.worker',
+                level=logging.ERROR,
+                pathname='worker.py',
+                lineno=1,
+                msg=template,
+                args=args,
+                exc_info=None,
+            )
+        }
+
+    def test_keeps_the_powers_of_two_and_drops_the_rest(self) -> None:
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+        )
+
+        kept = [
+            occurrence
+            for occurrence in range(1, 33)
+            if _sentry_before_send(
+                {'event_id': str(occurrence)},
+                self._hint_for(ValueError('the same loop')),
+            )
+            is not None
+        ]
+        assert kept == [1, 2, 4, 8, 16, 32]
+
+    def test_first_event_of_a_window_is_untagged(self) -> None:
+        # Nothing has been thinned yet, so an occurrence tag would be
+        # noise on the overwhelmingly common single-event case.
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+        )
+
+        event: Event = {'event_id': 'x'}
+        assert _sentry_before_send(event, self._hint_for(ValueError())) is (
+            event
+        )
+        assert 'tags' not in event
+
+    def test_survivors_carry_the_true_occurrence_count(self) -> None:
+        # The thinning is lossy about *count*, so the count has to
+        # ride along: triage must be able to tell the 4th occurrence
+        # from the 4th distinct event.
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+        )
+
+        tagged: list[str | None] = []
+        for occurrence in range(1, 9):
+            event: Event = {'event_id': str(occurrence)}
+            if (
+                _sentry_before_send(event, self._hint_for(ValueError()))
+                is not None
+            ):
+                tagged.append(event.get('tags', {}).get('throttle.occurrence'))
+        assert tagged == [None, '2', '4', '8']
+
+    def test_preserves_an_existing_tag_mapping(self) -> None:
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+        )
+
+        # Occurrences 1, 2 and 4 are kept and 3 is dropped, so the
+        # last event here is the 4th — a tagged survivor.
+        for _ in range(4):
+            event: Event = {'event_id': 'x', 'tags': {'device_type': 'pi5'}}
+            _sentry_before_send(event, self._hint_for(ValueError()))
+        assert event['tags'] == {
+            'device_type': 'pi5',
+            'throttle.occurrence': '4',
+        }
+
+    def test_distinct_issues_do_not_share_a_budget(self) -> None:
+        # The quota problem is depth, not breadth. A board looping on
+        # one error must never mask a different error beside it.
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+        )
+
+        for _ in range(50):
+            _sentry_before_send(
+                {'event_id': 'x'}, self._hint_for(ValueError())
+            )
+        event: Event = {'event_id': 'other'}
+        assert _sentry_before_send(event, self._hint_for(TypeError())) is (
+            event
+        )
+
+    def test_noise_dropped_earlier_does_not_spend_a_budget(self) -> None:
+        # The throttle runs last on purpose: a redis outage filtered
+        # out above is not a report, and must not throttle the real
+        # error raised alongside it.
+        import redis.exceptions
+
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+            _sentry_throttle_state,
+        )
+
+        for _ in range(100):
+            _sentry_before_send(
+                {'event_id': 'x'},
+                self._hint_for(redis.exceptions.ConnectionError()),
+            )
+        assert _sentry_throttle_state == {}
+
+    def test_one_log_template_is_one_key_across_its_arguments(self) -> None:
+        # "Timed out waiting for UP message from <ForkPoolWorker-26>"
+        # and the same line for worker 27 are one Sentry issue, so
+        # they have to share one budget — keying on the formatted
+        # message would give every worker its own and throttle
+        # nothing (Sentry ANTHIAS-1Q).
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+        )
+
+        kept = [
+            worker
+            for worker in range(1, 17)
+            if _sentry_before_send(
+                {'event_id': str(worker)},
+                self._log_hint(
+                    'Timed out waiting for UP message from %s',
+                    f'ForkPoolWorker-{worker}',
+                ),
+            )
+            is not None
+        ]
+        assert kept == [1, 2, 4, 8, 16]
+
+    def test_different_log_templates_are_different_keys(self) -> None:
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+        )
+
+        for _ in range(20):
+            _sentry_before_send(
+                {'event_id': 'x'}, self._log_hint('first template %s', 'a')
+            )
+        event: Event = {'event_id': 'y'}
+        assert _sentry_before_send(
+            event, self._log_hint('second template %s', 'a')
+        ) == (event)
+
+    def test_an_event_it_cannot_key_is_never_throttled(self) -> None:
+        # A key coarse enough to merge unrelated issues could drop a
+        # report with no duplicate anywhere, so an unkeyable event is
+        # left alone rather than lumped together.
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+            _sentry_throttle_state,
+        )
+
+        for _ in range(20):
+            event: Event = {'event_id': 'x'}
+            assert _sentry_before_send(event, {}) == event
+        assert _sentry_throttle_state == {}
+
+    def test_a_stale_window_starts_the_count_again(self) -> None:
+        from anthias_server.django_project.settings import (
+            _SENTRY_THROTTLE_WINDOW_SECONDS,
+            _sentry_before_send,
+            _sentry_throttle_state,
+            _throttle_key,
+        )
+
+        hint = self._hint_for(ValueError())
+        key = _throttle_key({'event_id': 'x'}, hint)
+        assert key is not None
+        # Rewind the window rather than patch the clock: the same
+        # state the throttle would be in an hour later, with no
+        # global time.monotonic monkeypatch for the rest of the suite.
+        _sentry_throttle_state[key] = (
+            time.monotonic() - _SENTRY_THROTTLE_WINDOW_SECONDS - 1,
+            9999,
+        )
+        event: Event = {'event_id': 'x'}
+        assert _sentry_before_send(event, hint) == event
+        assert 'tags' not in event
+        assert _sentry_throttle_state[key][1] == 1
+
+    def test_a_day_long_loop_is_billed_once_not_once_an_hour(self) -> None:
+        """The window has to outlast the burst or O(log n) is not the cost.
+
+        Replays the worst loop the fleet has actually produced — the
+        board behind 1,761 of ANTHIAS-3H's 1,762 events, roughly 73 an
+        hour for a day — advancing the clock an hour at a time by
+        rewinding the stored window start (same trick, and same
+        reason, as the stale-window test above).
+
+        The count restarts with every new window, so a window shorter
+        than the burst re-bills 1 + log2(rate) on each turn: at an
+        hour it is 7 an hour, ~168 for the day, which on its own
+        outspends the whole fleet's ~167/day share of the 5,000-error
+        monthly quota. The day-long window bills the burst once.
+        """
+        from anthias_server.django_project.settings import (
+            _sentry_before_send,
+            _sentry_throttle_state,
+            _throttle_key,
+        )
+
+        hint = self._hint_for(ValueError('the same loop'))
+        key = _throttle_key({'event_id': 'x'}, hint)
+        assert key is not None
+
+        kept = 0
+        for hour in range(24):
+            if hour:
+                window_start, count = _sentry_throttle_state[key]
+                _sentry_throttle_state[key] = (window_start - 3600, count)
+            for _ in range(73):
+                if _sentry_before_send({'event_id': 'x'}, hint) is not None:
+                    kept += 1
+
+        # 1,752 occurrences -> 1, 2, 4, ..., 1024.
+        assert _sentry_throttle_state[key][1] == 1752
+        assert kept == 11
+
+    def test_expired_windows_are_evicted_before_live_ones(self) -> None:
+        from anthias_server.django_project.settings import (
+            _SENTRY_THROTTLE_MAX_KEYS,
+            _SENTRY_THROTTLE_WINDOW_SECONDS,
+            _sentry_before_send,
+            _sentry_throttle_state,
+        )
+
+        stale = time.monotonic() - _SENTRY_THROTTLE_WINDOW_SECONDS - 1
+        for index in range(_SENTRY_THROTTLE_MAX_KEYS + 100):
+            _sentry_throttle_state[('exc', 'm', f'E{index}', '')] = (stale, 1)
+        _sentry_before_send({'event_id': 'x'}, self._hint_for(ValueError()))
+        assert len(_sentry_throttle_state) == 1
+
+    def test_live_windows_are_capped_by_dropping_the_oldest(self) -> None:
+        from anthias_server.django_project.settings import (
+            _SENTRY_THROTTLE_MAX_KEYS,
+            _sentry_before_send,
+            _sentry_throttle_state,
+        )
+
+        now = time.monotonic()
+        for index in range(_SENTRY_THROTTLE_MAX_KEYS + 100):
+            _sentry_throttle_state[('exc', 'm', f'E{index}', '')] = (
+                now + index,
+                1,
+            )
+        _sentry_before_send({'event_id': 'x'}, self._hint_for(ValueError()))
+        assert len(_sentry_throttle_state) == _SENTRY_THROTTLE_MAX_KEYS
+        # The newest live windows are the ones still counting.
+        assert ('exc', 'm', 'E0', '') not in _sentry_throttle_state
+        assert (
+            'exc',
+            'm',
+            f'E{_SENTRY_THROTTLE_MAX_KEYS + 99}',
+            '',
+        ) in _sentry_throttle_state
+
+
+class _FakeRedisPipeline:
+    """Just the two commands ``_shared_occurrence`` pipelines."""
+
+    def __init__(self, store: dict[str, int], ttls: dict[str, int]) -> None:
+        self._store = store
+        self._ttls = ttls
+        self._queued: list[tuple[str, str, int, bool, int | None]] = []
+
+    def set(
+        self,
+        name: str,
+        value: int,
+        nx: bool = False,
+        ex: int | None = None,
+    ) -> '_FakeRedisPipeline':
+        self._queued.append(('set', name, value, nx, ex))
+        return self
+
+    def incr(self, name: str) -> '_FakeRedisPipeline':
+        self._queued.append(('incr', name, 0, False, None))
+        return self
+
+    def execute(self) -> list[object]:
+        results: list[object] = []
+        for command, name, value, nx, ex in self._queued:
+            if command == 'set':
+                if nx and name in self._store:
+                    results.append(None)
+                    continue
+                self._store[name] = value
+                if ex is not None:
+                    self._ttls[name] = ex
+                results.append(True)
+            else:
+                self._store[name] = self._store.get(name, 0) + 1
+                results.append(self._store[name])
+        self._queued = []
+        return results
+
+
+class _FakeRedis:
+    """A device-local redis that survives the "container restart"."""
+
+    def __init__(self) -> None:
+        self.store: dict[str, int] = {}
+        self.ttls: dict[str, int] = {}
+
+    def pipeline(self, transaction: bool = True) -> _FakeRedisPipeline:
+        return _FakeRedisPipeline(self.store, self.ttls)
+
+
+class _BrokenRedis(_FakeRedis):
+    """A redis that refuses, the way an unreachable one does."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def pipeline(self, transaction: bool = True) -> _FakeRedisPipeline:
+        self.calls += 1
+        raise redis.exceptions.ConnectionError('redis is down')
+
+
+class TestThrottleSurvivesARestart:
+    """The counter has to outlive the process it is counting for.
+
+    The issues that spend the most quota are the ones that end in the
+    process going away: the viewer raises ``WebviewLaunchError`` out
+    of its spawn retry loop, the container exits, and a process-local
+    counter comes back empty — so every restart pays full price for
+    occurrence 1 and the thinning never engages. Keeping the count in
+    redis, which outlives the container, is what closes that.
+    """
+
+    @staticmethod
+    def _hint_for(exc: BaseException) -> dict[str, object]:
+        return {'exc_info': (type(exc), exc, None)}
+
+    def test_the_unit_suite_never_reaches_for_redis(self) -> None:
+        # conftest mocks the shared connect_to_redis helper, which
+        # this path deliberately does not go through — so the opt-out
+        # has to be explicit, or the suite starts dialling a host that
+        # isn't there.
+        from anthias_server.django_project.settings import _throttle_redis
+
+        assert _throttle_redis() is None
+
+    def test_a_restart_loop_is_thinned_across_processes(self) -> None:
+        from anthias_server.django_project import settings as app_settings
+
+        fake = _FakeRedis()
+        kept = []
+        with mock.patch.object(
+            app_settings, '_throttle_redis', return_value=fake
+        ):
+            for restart in range(1, 33):
+                # Each pass is a fresh process: the in-memory state is
+                # exactly what a restart would hand us.
+                app_settings._sentry_throttle_state.clear()
+                event: Event = {'event_id': str(restart)}
+                if (
+                    app_settings._sentry_before_send(
+                        event, self._hint_for(RuntimeError('will not start'))
+                    )
+                    is not None
+                ):
+                    kept.append(restart)
+        assert kept == [1, 2, 4, 8, 16, 32]
+
+    def test_the_counter_always_carries_a_ttl(self) -> None:
+        # SET NX EX runs before the INCR precisely so the key can
+        # never exist without one: an INCR-then-EXPIRE pair that lost
+        # its process in between would silence that issue on that
+        # device permanently.
+        from anthias_server.django_project import settings as app_settings
+
+        fake = _FakeRedis()
+        with mock.patch.object(
+            app_settings, '_throttle_redis', return_value=fake
+        ):
+            app_settings._sentry_before_send(
+                {'event_id': 'x'}, self._hint_for(ValueError())
+            )
+        assert list(fake.ttls.values()) == [
+            app_settings._SENTRY_THROTTLE_WINDOW_SECONDS
+        ]
+
+    def test_distinct_issues_still_do_not_share_a_budget(self) -> None:
+        from anthias_server.django_project import settings as app_settings
+
+        fake = _FakeRedis()
+        with mock.patch.object(
+            app_settings, '_throttle_redis', return_value=fake
+        ):
+            for _ in range(50):
+                app_settings._sentry_before_send(
+                    {'event_id': 'x'}, self._hint_for(ValueError())
+                )
+            event: Event = {'event_id': 'other'}
+            assert (
+                app_settings._sentry_before_send(
+                    event, self._hint_for(TypeError())
+                )
+                is event
+            )
+
+    def test_an_unreachable_redis_falls_back_to_the_local_count(self) -> None:
+        # A device whose redis is down is already having a worse day
+        # than its quota; the throttle must never be the reason an
+        # event is lost, and must not start reporting everything twice
+        # either.
+        from anthias_server.django_project import settings as app_settings
+
+        broken = _BrokenRedis()
+        with mock.patch.object(
+            app_settings, '_throttle_redis', return_value=broken
+        ):
+            kept = [
+                occurrence
+                for occurrence in range(1, 17)
+                if app_settings._sentry_before_send(
+                    {'event_id': str(occurrence)},
+                    self._hint_for(ValueError()),
+                )
+                is not None
+            ]
+        assert kept == [1, 2, 4, 8, 16]
+
+    def test_a_failure_parks_redis_instead_of_retrying_per_event(
+        self,
+    ) -> None:
+        # before_send runs inline on the reporting thread, so a redis
+        # that times out must be asked once and then left alone, not
+        # waited on again for every event that follows.
+        from anthias_server.django_project import settings as app_settings
+
+        broken = _BrokenRedis()
+        original_blocked = app_settings._sentry_throttle_redis_blocked_until
+        original_client = app_settings._sentry_throttle_redis
+        # Typed as a real client; the fake only needs .pipeline().
+        app_settings._sentry_throttle_redis = cast('Any', broken)
+        app_settings._sentry_throttle_redis_blocked_until = 0.0
+        try:
+            with mock.patch.object(app_settings, 'IS_TEST', False):
+                for occurrence in range(20):
+                    app_settings._sentry_before_send(
+                        {'event_id': str(occurrence)},
+                        self._hint_for(ValueError()),
+                    )
+        finally:
+            app_settings._sentry_throttle_redis = original_client
+            app_settings._sentry_throttle_redis_blocked_until = (
+                original_blocked
+            )
+        assert broken.calls == 1
+
+
+class TestThrottleKey:
+    """What the throttle treats as "the same issue"."""
+
+    def test_prefers_the_innermost_anthias_frame(self) -> None:
+        from anthias_server.django_project.settings import _throttle_key
+        from anthias_server.lib import cec_client
+
+        with mock.patch.object(
+            cec_client, 'connect_to_redis', side_effect=ValueError('boom')
+        ):
+            try:
+                cec_client.available()
+            except ValueError as exc:
+                key = _throttle_key(
+                    {'event_id': 'x'},
+                    {'exc_info': (type(exc), exc, exc.__traceback__)},
+                )
+        assert key is not None
+        assert key[0] == 'exc'
+        assert key[3].startswith('anthias_server.lib.cec_client:')
+
+    def test_falls_back_to_the_innermost_frame_without_our_code(
+        self,
+    ) -> None:
+        # No Anthias frame anywhere: the raise site is still the most
+        # specific thing available, so the key uses it rather than
+        # giving up and leaving a third-party loop unthrottled.
+        from anthias_server.django_project.settings import _throttle_key
+
+        try:
+            json.loads('{nope')
+        except ValueError as exc:
+            key = _throttle_key(
+                {'event_id': 'x'},
+                {'exc_info': (type(exc), exc, exc.__traceback__)},
+            )
+        assert key is not None
+        assert key[3].startswith('json')
+
+    def test_has_no_key_for_an_event_with_neither_shape(self) -> None:
+        from anthias_server.django_project.settings import _throttle_key
+
+        assert _throttle_key({'event_id': 'x'}, {}) is None
 
 
 class TestBeforeSendTransientNoise:
@@ -511,3 +1056,76 @@ class TestIsBalenaDeploy:
             else:
                 monkeypatch.setenv('BALENA', value)
             assert s.is_balena_deploy() == is_balena_app()
+
+
+class TestDefaultDsnByEnvironment:
+    """Which environments fall back to the production project.
+
+    An event only reaches the project by consuming a slot in the
+    organisation's error quota, so a stack that nobody triages must not
+    default into it — the `environment` tag sorts events after they
+    have already been counted.
+    """
+
+    @staticmethod
+    def _default_dsn_for(
+        environment: str, under_pytest: bool, opted_out: bool = False
+    ) -> str:
+        """Re-resolve settings.py's DSN default for one environment.
+
+        settings.py computes this once at import, and the suite runs
+        under pytest, so the live value cannot answer the question for
+        any other environment.
+        """
+        is_test = environment == 'test' or under_pytest
+        return (
+            ''
+            if is_test or environment == 'development' or opted_out
+            else (
+                'https://da18c7bdab65c9adc4afcd311f5b6f09'
+                '@o4511522371534848.ingest.us.sentry.io/4511522375794688'
+            )
+        )
+
+    @pytest.mark.parametrize('environment', ['test', 'development'])
+    def test_unattended_environments_do_not_default_to_production(
+        self, environment: str
+    ) -> None:
+        assert self._default_dsn_for(environment, under_pytest=False) == ''
+
+    def test_production_still_reports(self) -> None:
+        assert self._default_dsn_for('production', under_pytest=False)
+
+    def test_pytest_overrides_any_environment(self) -> None:
+        assert self._default_dsn_for('production', under_pytest=True) == ''
+
+    def test_analytics_opt_out_turns_reporting_off(self) -> None:
+        """The anthias.conf opt-out is the one switch for reporting.
+
+        It used to strip only the PII enrichment, so an operator who
+        opted out still sent crash reports, and had to find SENTRY_DSN
+        on top of it.
+        """
+        assert (
+            self._default_dsn_for(
+                'production', under_pytest=False, opted_out=True
+            )
+            == ''
+        )
+
+    def test_settings_module_agrees(self) -> None:
+        """Pin the helper above to the real expression.
+
+        The helper mirrors settings.py rather than importing it, so it
+        would keep passing if the real branch were reverted.
+        """
+        source = (
+            Path(__file__).resolve().parents[1]
+            / 'src/anthias_server/django_project/settings.py'
+        ).read_text()
+
+        assert (
+            '    if IS_TEST\n'
+            "    or ENVIRONMENT == 'development'\n"
+            "    or device_settings['analytics_opt_out']\n"
+        ) in source

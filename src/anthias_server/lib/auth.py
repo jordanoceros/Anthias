@@ -2,7 +2,7 @@
 
 The legacy ``Auth`` / ``NoAuth`` / ``BasicAuth`` abstractions have been
 retired in favour of Django's built-in primitives. Anthias now has
-three credential paths, each with a distinct caller and trust model:
+four credential paths, each with a distinct caller and trust model:
 
 1. **Browser session** (operators using the dashboard).
    Driven by ``django.contrib.auth``: the login form posts to
@@ -20,12 +20,17 @@ three credential paths, each with a distinct caller and trust model:
    signal we care about is "this caller is still on Basic", not the
    request rate. Pre-2826 versions of Anthias-CLI and any third-party
    scripts that were written against the old auth keep working
-   unchanged. The bearer-token path that will eventually replace
-   this is tracked as a follow-up — it needs its own UI for create /
-   list / revoke and a multi-token model with hashed storage,
-   neither of which fits in this PR.
+   unchanged. New integrations should use a bearer token (below).
 
-3. **Viewer ↔ server shared secret** (intra-device, same trust
+3. **API bearer tokens** (headless integrations, e.g. a controller
+   managing several screens).
+   ``Authorization: Bearer <token>`` against hashed, revocable
+   :class:`anthias_server.app.models.ApiToken` rows the operator
+   creates and revokes on the settings page. Ignored while auth is
+   disabled — see :mod:`anthias_server.lib.api_tokens` for the
+   lifecycle and that contract.
+
+4. **Viewer ↔ server shared secret** (intra-device, same trust
    boundary).
    The viewer process can't carry an operator session, but it does
    need to call a small set of internal endpoints (currently just
@@ -51,6 +56,9 @@ This module's surface is:
   the last callers still using the legacy header without being
   flooded by chatty polling clients. Also gated by ``auth_backend``
   (no-ops when the operator has turned auth off).
+* ``BearerTokenAuthentication`` — ``Authorization: Bearer`` against
+  :class:`anthias_server.app.models.ApiToken`, with the same
+  auth-backend gate.
 * ``GatedSessionAuthentication`` — DRF's ``SessionAuthentication``
   with the same auth-backend gate so an incidental session cookie
   doesn't trigger CSRF rejection on write endpoints when auth is
@@ -73,6 +81,7 @@ from functools import wraps
 from typing import (
     TYPE_CHECKING,
     Any,
+    NamedTuple,
     ParamSpec,
     TypeVar,
     cast,
@@ -82,6 +91,8 @@ if TYPE_CHECKING:
     from django.contrib.auth.models import User
     from django.http import HttpRequest, HttpResponse
     from rest_framework.request import Request as DRFRequest
+
+    from anthias_server.app.models import ApiToken
 
     # ``apply_auth_settings`` and ``_operator_user`` are called from
     # both the Django HTML write path (``HttpRequest``) and the DRF
@@ -191,8 +202,14 @@ def _build_drf_auth_classes() -> dict[str, type]:
     Neither is appropriate when auth is turned off.
     """
     from rest_framework.authentication import (
+        BaseAuthentication,
         BasicAuthentication,
         SessionAuthentication,
+        get_authorization_header,
+    )
+    from rest_framework.exceptions import (
+        AuthenticationFailed,
+        PermissionDenied,
     )
 
     class _AuthBackendGated:
@@ -275,14 +292,81 @@ def _build_drf_auth_classes() -> dict[str, type]:
         ``authenticate`` before the CSRF check runs.
         """
 
+    class _BearerTokenAuthentication(BaseAuthentication):
+        keyword = b'bearer'
+
+        def authenticate(
+            self, request: DRFRequest
+        ) -> tuple[User, ApiToken] | None:
+            from anthias_server.lib.api_tokens import authenticate_token
+
+            parts = get_authorization_header(request).split()
+            if not parts or parts[0].lower() != self.keyword:
+                return None
+            if len(parts) != 2:
+                raise AuthenticationFailed(
+                    'Invalid Authorization header. Expected "Bearer <token>".'
+                )
+            try:
+                plaintext = parts[1].decode('ascii')
+            except UnicodeDecodeError as exc:
+                raise AuthenticationFailed('Invalid token.') from exc
+            if _plaintext_transport(request):
+                # Refused before the lookup: the token has already
+                # crossed the network in clear text, and accepting it
+                # would teach the integration that this is fine. Tokens
+                # are new, so nothing depends on using them over HTTP.
+                raise AuthenticationFailed(
+                    'API tokens are only accepted over HTTPS. Use '
+                    'https:// and revoke this token if it was sent over '
+                    'the network in clear text.'
+                )
+            token = authenticate_token(plaintext)
+            if token is None:
+                raise AuthenticationFailed('Invalid or revoked token.')
+            from anthias_server.lib.api_tokens import token_refusal
+            from anthias_server.lib.management import request_via_m2m
+
+            refusal = token_refusal(
+                token,
+                request.method or '',
+                request.path,
+                request_via_m2m(request),
+            )
+            if refusal:
+                raise PermissionDenied(refusal)
+            return (token.user, token)
+
+        def authenticate_header(self, request: DRFRequest) -> str:
+            return 'Bearer realm="api"'
+
+    class BearerTokenAuthentication(
+        _AuthBackendGated, _BearerTokenAuthentication
+    ):
+        """``Authorization: Bearer <token>`` against
+        :class:`anthias_server.app.models.ApiToken`.
+
+        Declines requests without a Bearer header so the other
+        authenticators get their turn, and answers 401 for a header
+        whose token is unknown, revoked, or belongs to an inactive
+        user. Gated like the other classes: while auth is disabled
+        the header is ignored and the request runs anonymously
+        against the open API (see :mod:`anthias_server.lib.api_tokens`).
+        """
+
     return {
+        'BearerTokenAuthentication': BearerTokenAuthentication,
         'DeprecatedBasicAuthentication': DeprecatedBasicAuthentication,
         'GatedSessionAuthentication': GatedSessionAuthentication,
     }
 
 
 _DRF_AUTH_CLASS_NAMES = frozenset(
-    {'DeprecatedBasicAuthentication', 'GatedSessionAuthentication'}
+    {
+        'BearerTokenAuthentication',
+        'DeprecatedBasicAuthentication',
+        'GatedSessionAuthentication',
+    }
 )
 
 
@@ -360,6 +444,21 @@ def _login_redirect(request: HttpRequest) -> HttpResponse:
     return redirect(
         f'{login_url}?{urlencode({"next": request.get_full_path()})}'
     )
+
+
+def _plaintext_transport(request: Any) -> bool:
+    """True for a request that reached us over plain HTTP from outside.
+
+    Only meaningful behind Caddy (``FORWARDED_ALLOW_IPS`` set, which is
+    also what makes ``is_secure()`` honour X-Forwarded-Proto): then a
+    non-secure request came in on :80. Development and test setups
+    talk to the server directly and have no HTTPS at all.
+    """
+    from django.conf import settings as django_settings
+
+    if not getattr(django_settings, 'BEHIND_TLS_PROXY', False):
+        return False
+    return not request.is_secure()
 
 
 def authorized[**P, R](
@@ -456,6 +555,27 @@ _ERR_PWD_MISMATCH = 'New passwords do not match!'
 # matching User row → lockout. Validate centrally here so both write
 # paths share the same gate.
 _VALID_AUTH_BACKENDS = frozenset({'', 'auth_basic'})
+
+
+class AuthChange(NamedTuple):
+    """What a settings save did to the device's authentication.
+
+    The two halves are reported separately because different things
+    revoke them. A User write is picked up by the ``post_save``
+    receiver in :mod:`anthias_server.app.signals`, wherever it came
+    from; a backend toggle touches no User row at all, so only the
+    caller can know about it. Collapsing both into one "something
+    changed" bool — which is what this used to be — made the settings
+    views fan a second, redundant ``force_disconnect`` out over Redis
+    for every credential rotation.
+    """
+
+    #: ``auth_backend`` itself was switched on or off. Nothing else
+    #: sees this, so the settings-save paths must reap sockets for it.
+    backend_changed: bool
+    #: The operator's username or password was rotated, or the initial
+    #: operator was created. Already reaped by the User receiver.
+    credentials_rotated: bool
 
 
 def _operator_user(
@@ -621,6 +741,7 @@ def _create_initial_operator(
     """First-time enable: no User row exists yet, so both username
     and password are required and the form's confirm field must
     match."""
+    from django.contrib.auth.hashers import make_password
     from django.contrib.auth.models import User
 
     if not new_username:
@@ -637,16 +758,27 @@ def _create_initial_operator(
     # password against the proposed username.
     _validate_password_strength(new_pwd, User(username=new_username))
 
-    user, _ = User.objects.update_or_create(
+    # One write, deliberately. update_or_create() followed by
+    # set_password()/save() is two User saves for a single operator
+    # action, and post_save fires the /ws revocation receiver on each
+    # — two disconnect_all() broadcasts, each paying the synchronous
+    # channel-layer timeout in full if Redis is down.
+    #
+    # Still update_or_create rather than a read-then-save, so the
+    # upsert stays atomic: two first-time enables racing each other
+    # would otherwise both find no row and the loser would get an
+    # IntegrityError on the unique username instead of updating.
+    # Hashing up front is what collapses it to one write —
+    # make_password() is exactly what set_password() stores.
+    User.objects.update_or_create(
         username=new_username,
         defaults={
+            'password': make_password(new_pwd),
             'is_staff': True,
             'is_superuser': True,
             'is_active': True,
         },
     )
-    user.set_password(new_pwd)
-    user.save()
 
 
 def apply_auth_settings(
@@ -658,22 +790,24 @@ def apply_auth_settings(
     new_pwd: str,
     new_pwd_confirm: str,
     prev_auth_backend: str,
-) -> bool:
+) -> AuthChange:
     """Validate and persist auth-related settings changes.
 
     Raises ``AuthSettingsError`` with an operator-friendly message
     when the input is rejected. On success, mutates the
     ``django.contrib.auth.User`` row backing the operator account.
 
-    Returns True when the change invalidates credentials that are
-    already in use — the backend was switched on or off, or the
-    operator's username/password was rotated. Both settings-save
-    surfaces use that to close open /ws sockets (see
-    :func:`anthias_server.app.consumers.disconnect_all`), because a
-    socket is authorized once at handshake time and would otherwise
-    outlive the credentials it was accepted under. Keeping the
-    decision here rather than at the call sites is what stops the HTML
-    and DRF paths from drifting apart on it.
+    Returns an :class:`AuthChange` saying which half of the device's
+    authentication this touched — the backend flag, the operator's
+    credentials, or both. Either invalidates credentials already in
+    use, so either has to close open /ws sockets (see
+    :func:`anthias_server.app.consumers.disconnect_all`): a socket is
+    authorized once at handshake time and would otherwise outlive the
+    credentials it was accepted under. They are reported separately
+    because the credential half is already reaped by the User
+    ``post_save`` receiver, so only ``backend_changed`` is the
+    caller's job. Keeping the decision here rather than at the call
+    sites is what stops the HTML and DRF paths from drifting apart.
     The caller is responsible for persisting ``auth_backend`` itself
     (we don't touch the conf file from here so a failed write of one
     setting can't half-apply auth).
@@ -749,7 +883,9 @@ def apply_auth_settings(
         # Turning auth off: nothing to do to the User row (it is kept
         # so re-enabling doesn't lose the operator), but every open
         # socket was accepted under the old regime.
-        return backend_changed
+        return AuthChange(
+            backend_changed=backend_changed, credentials_rotated=False
+        )
 
     if operator is not None:
         credentials_rotated = _update_existing_operator(
@@ -759,14 +895,19 @@ def apply_auth_settings(
             new_pwd_confirm=new_pwd_confirm,
             current_pass_correct=current_pass_correct,
         )
-        return backend_changed or credentials_rotated
+        return AuthChange(
+            backend_changed=backend_changed,
+            credentials_rotated=credentials_rotated,
+        )
 
     _create_initial_operator(
         new_username=new_username,
         new_pwd=new_pwd,
         new_pwd_confirm=new_pwd_confirm,
     )
-    return True
+    return AuthChange(
+        backend_changed=backend_changed, credentials_rotated=True
+    )
 
 
 def operator_username() -> str:

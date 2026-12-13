@@ -39,6 +39,11 @@ if not _django_apps.apps_ready:
 
 # Place imports that uses Django in this block.
 
+from anthias_common.board import (
+    LOW_RAM_THRESHOLD_KB,
+    get_total_mem_kb,
+    read_mem_total_kb,
+)
 from anthias_common.utils import (
     STAGED_UPLOAD_DIR,
     STAGED_UPLOAD_MAX_AGE_MIN,
@@ -88,6 +93,48 @@ celery = Celery(
     backend=CELERY_RESULT_BACKEND,
     broker=CELERY_BROKER_URL,
     result_expires=CELERY_TASK_RESULT_EXPIRES,
+    # Controller-mode fan-out tasks live with the controller app.
+    include=['anthias_server.controller.tasks'],
+)
+
+# Pool size on a board below ``LOW_RAM_THRESHOLD_KB``. Celery's default
+# is one prefork child per core, and every child carries the whole
+# Django app (about 90 MB on a 64-bit Pi). On a 1 GB Pi 3 the four of
+# them, beat and the parent took about 600 MB, which left QtWebEngine
+# nothing: the kernel OOM-killed the viewer and every respawn then
+# stalled paging its own code back in, so the screen never came up.
+# Two keeps a long download from holding up the once-a-minute
+# housekeeping tasks while giving the viewer back two children's worth.
+LOW_RAM_WORKER_CONCURRENCY = 2
+# A child above this (kibibytes) is replaced after its current task,
+# so one large image or video probe cannot keep the memory it grew to.
+LOW_RAM_WORKER_MAX_MEMORY_PER_CHILD_KB = 200_000
+
+
+def low_ram_worker_settings(
+    total_kb: int | None,
+) -> dict[str, int]:
+    """Celery worker settings for a host with ``total_kb`` of RAM.
+
+    Empty when the host is not low on RAM, or when its size is
+    unknown: Celery's own defaults then apply.
+    """
+    if total_kb is None or total_kb >= LOW_RAM_THRESHOLD_KB:
+        return {}
+    return {
+        'worker_concurrency': LOW_RAM_WORKER_CONCURRENCY,
+        'worker_max_memory_per_child': (
+            LOW_RAM_WORKER_MAX_MEMORY_PER_CHILD_KB
+        ),
+    }
+
+
+# Read here, not from the host agent's Redis key: the worker sizes its
+# pool before it would have a reason to wait for Redis, and balena runs
+# no host agent at all. A ``--concurrency`` on the command line still
+# wins over this.
+celery.conf.update(
+    low_ram_worker_settings(read_mem_total_kb() or get_total_mem_kb())
 )
 
 
@@ -210,6 +257,18 @@ NORMALIZE_VIDEO_TIME_LIMIT_S = 120
 NORMALIZE_VIDEO_SOFT_TIME_LIMIT_S = (
     NORMALIZE_VIDEO_TIME_LIMIT_S - MEDIA_TASK_TIMEOUT_HEADROOM_S
 )
+
+# How often controller mode polls its screens' status (see
+# anthias_server.controller.tasks.refresh_nodes). Five minutes: status
+# and health change slowly, every poll costs each screen an /info call,
+# and the Screens page's "Check now" refreshes on demand. Must equal
+# controller.tasks.STATUS_INTERVAL_S (pinned by a test).
+CONTROLLER_STATUS_INTERVAL_S = 300
+# Controller housekeeping (controller.tasks.controller_housekeeping):
+# drop expired join requests, prune revocations, keep the CRL fresh and
+# renew screen certificates the push connection did not. Hourly; every
+# step is cheap when there is nothing to do.
+CONTROLLER_HOUSEKEEPING_INTERVAL_S = 3600
 
 # How often the scheduled display-power tick runs. One minute is the
 # resolution of the schedule itself (times are HH:MM), so a coarser
@@ -346,6 +405,21 @@ def setup_periodic_tasks(sender: Any, **kwargs: Any) -> None:
         DISPLAY_POWER_SCHEDULE_INTERVAL_S,
         apply_display_power_schedule.s(),
         name='display_power_schedule',
+    )
+    # Screen status for controller mode. The task returns at once when
+    # controller mode is off, so devices that never use it pay one
+    # settings read every five minutes.
+    sender.add_periodic_task(
+        CONTROLLER_STATUS_INTERVAL_S,
+        sender.signature('anthias_server.controller.tasks.refresh_nodes'),
+        name='controller_refresh_nodes',
+    )
+    sender.add_periodic_task(
+        CONTROLLER_HOUSEKEEPING_INTERVAL_S,
+        sender.signature(
+            'anthias_server.controller.tasks.controller_housekeeping'
+        ),
+        name='controller_housekeeping',
     )
 
 
@@ -562,6 +636,14 @@ def send_telemetry_task() -> None:
 
 @celery.task
 def cleanup() -> None:
+    from anthias_server.lib import backup_helper
+
+    # API-created backup archives carry the secret key and password
+    # hash; never leave them on disk past their download window.
+    backup_helper.prune_archives(
+        path.join(getenv('HOME') or '', backup_helper.static_dir)
+    )
+
     asset_dir = settings['assetdir']
     if not path.isdir(asset_dir):
         return

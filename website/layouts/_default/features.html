@@ -3,6 +3,7 @@
     <div class="max-w-7xl mx-auto">
         <h1 class="text-white text-4xl md:text-5xl font-extrabold tracking-tight">Features</h1>
         <p class="text-white/60 text-lg mt-4 max-w-xl">Everything Anthias does, in plain language: what you can show, when it plays, and how you manage it all.</p>
+        {{ partial "page-tools.html" . }}
     </div>
 </header>
 
@@ -59,6 +60,7 @@
                 <p class="text-zinc-500 mt-2 text-sm leading-relaxed">1080p output with smooth, hardware-accelerated video. Sound goes out through HDMI or the headphone jack, whichever you prefer.</p>
             </div>
         </div>
+        {{ partial "screenshot-figure.html" (dict "name" "add-asset" "alt" "The Add asset dialog, with tabs for adding content from a URL, an uploaded file or an app" "caption" "Add a web page, a stream, a file or an app from one dialog." "class" "mt-12 max-w-5xl mx-auto" "sizes" "(min-width: 64rem) 64rem, 100vw") }}
     </div>
 </section>
 
@@ -103,8 +105,8 @@
                 <div class="w-10 h-10 rounded-lg bg-brand-yellow/20 flex items-center justify-center mb-4">
                     <svg class="w-5 h-5 text-brand-dark" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 6h16M4 10h16M4 14h10M4 18h7"/></svg>
                 </div>
-                <h3 class="text-lg font-bold">Drag to reorder, or shuffle</h3>
-                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Arrange your playlist by dragging items into place, or turn on shuffle to mix things up on every loop.</p>
+                <h3 class="text-lg font-bold">Reorder, or shuffle</h3>
+                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Arrange your playlist by dragging items into place, with the arrow keys, or from a quick move menu. Or turn on shuffle to mix things up on every loop.</p>
             </div>
 
             <div class="feature-card">
@@ -129,6 +131,14 @@
                 </div>
                 <h3 class="text-lg font-bold">No app to install</h3>
                 <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Open the dashboard from your laptop, phone, or tablet. There's no cloud account. Anthias runs on the device itself, on your own network.</p>
+            </div>
+
+            <div class="feature-card scroll-mt-24" id="accessibility">
+                <div class="w-10 h-10 rounded-lg bg-brand-purple/10 flex items-center justify-center mb-4">
+                    {{ partial "icon.html" (dict "name" "universal-access" "size" "1.25rem" "class" "text-brand-purple") }}
+                </div>
+                <h3 class="text-lg font-bold">Accessible to everyone</h3>
+                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">The dashboard is built to WCAG 2.2 Level AA. High-contrast text and controls, a clear focus outline, full keyboard control, and screen reader support, so people with low vision or who don't use a mouse can run their screens too.</p>
             </div>
 
             <div class="feature-card">
@@ -171,6 +181,7 @@
                 <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Reboot or power off the player from the dashboard, without walking over to the screen. Useful when your displays are scattered around a building.</p>
             </div>
         </div>
+        {{ partial "screenshot-figure.html" (dict "name" "home" "alt" "The Anthias dashboard: the schedule overview listing each asset with its schedule window, duration and an Enabled toggle" "caption" "The dashboard, served by the screen itself." "class" "mt-12 max-w-5xl mx-auto" "sizes" "(min-width: 64rem) 64rem, 100vw") }}
     </div>
 </section>
 
@@ -184,7 +195,7 @@
                     <svg class="w-5 h-5 text-brand-dark" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM18 14h3M14 18h3v3h-3zM18 18h3v3"/></svg>
                 </div>
                 <h3 class="text-lg font-bold">Onboarding right on the screen</h3>
-                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">On first boot, your TV shows the device's network address and a QR code. Scan it with your phone and you land straight on the dashboard.</p>
+                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">On first boot, your TV shows the device's network address and a QR code. Scan it with your phone and you land straight on the dashboard. No network yet? The screen raises its own temporary WiFi network so you can <a class="text-brand-purple underline underline-offset-2 hover:no-underline" href="/docs/wifi-setup/">connect it from your phone</a>.</p>
             </div>
 
             <div class="feature-card">
@@ -192,15 +203,15 @@
                     <svg class="w-5 h-5 text-brand-purple" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
                 </div>
                 <h3 class="text-lg font-bold">Optional password protection</h3>
-                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Turn on a username and password so only the people you trust can change what's playing. Off by default for quick setup, on whenever you want it.</p>
+                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Turn on a username and password so only the people you trust can change what's playing. Off by default for quick setup, with a warning on every page until you turn it on.</p>
             </div>
 
             <div class="feature-card">
                 <div class="w-10 h-10 rounded-lg bg-brand-yellow/20 flex items-center justify-center mb-4">
                     <svg class="w-5 h-5 text-brand-dark" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
                 </div>
-                <h3 class="text-lg font-bold">Easy HTTPS encryption</h3>
-                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Encrypt the dashboard with one command. Pick a self-signed certificate for a private setup, a free auto-renewing one for your own domain, or bring your own certificate.</p>
+                <h3 class="text-lg font-bold">HTTPS out of the box</h3>
+                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">The dashboard is encrypted from the first boot with the screen's own certificate. Upload your own certificate in Settings, or use a free auto-renewing one for your own domain.</p>
             </div>
         </div>
     </div>
@@ -216,7 +227,7 @@
                     <svg class="w-5 h-5 text-brand-dark" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg>
                 </div>
                 <h3 class="text-lg font-bold">Backup and restore in one file</h3>
-                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Download a single file with your settings and asset list. Upload it later to put everything back, or move it to a brand-new device.</p>
+                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Download a single file with your settings and assets. Upload it later to put everything back, or move it to a brand-new device. The device's own keys are left out unless you choose to include them, encrypted with a password.</p>
             </div>
 
             <div class="feature-card">
@@ -224,7 +235,7 @@
                     <svg class="w-5 h-5 text-brand-purple" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path d="M16 18l2-2-2-2M8 6L6 8l2 2"/><path d="M14.5 4l-5 16"/></svg>
                 </div>
                 <h3 class="text-lg font-bold">Plays well with your tools</h3>
-                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Push content and control playback from your own scripts. The programmable interface is fully documented and stays compatible with older integrations.</p>
+                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Push content and control playback from your own scripts. The programmable interface is fully documented, stays compatible with older integrations, and takes a revocable API token per script.</p>
             </div>
 
             <div class="feature-card">
@@ -234,14 +245,23 @@
                 <h3 class="text-lg font-bold">Manage many screens with Balena</h3>
                 <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Deploy and update Anthias across a fleet of devices through Balena, with over-the-air updates handled for you.</p>
             </div>
+
+            <div class="feature-card">
+                <div class="w-10 h-10 rounded-lg bg-brand-purple/10 flex items-center justify-center mb-4">
+                    <svg class="w-5 h-5 text-brand-purple" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="9" height="7" rx="1"/><rect x="13" y="3" width="9" height="7" rx="1"/><rect x="7.5" y="14" width="9" height="7" rx="1"/><path d="M6.5 10v2h11v-2M12 12v2"/></svg>
+                </div>
+                <h3 class="text-lg font-bold">One playlist, several screens</h3>
+                <p class="text-zinc-500 mt-2 text-sm leading-relaxed">Make one device the controller and publish its playlist to the other screens on your network, with their status and health on one page. <a href="/docs/multi-screen/" class="text-brand-purple underline">How it works</a>.</p>
+            </div>
         </div>
+        {{ partial "screenshot-figure.html" (dict "name" "screens" "alt" "The Screens page of a controller: a screen waiting for approval, and the managed screens with their status, health and last publish" "caption" "A controller's **Screens** page." "class" "mt-12 max-w-5xl mx-auto" "sizes" "(min-width: 64rem) 64rem, 100vw") }}
     </div>
 </section>
 
 <section class="bg-bg-light py-16 lg:py-24 px-6 md:px-12 lg:px-20">
     <div class="max-w-7xl mx-auto">
         <h2 class="text-2xl font-bold">Supported hardware</h2>
-        <p class="text-zinc-500 mt-2 max-w-xl">Anthias runs on Raspberry Pi single-board computers and 64-bit x86 PCs.</p>
+        <p class="text-zinc-500 mt-2 max-w-xl">Anthias runs on Raspberry Pi single-board computers and 64-bit x86 PCs, plus 64-bit ARM single-board computers on a best-effort basis.</p>
         <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4 mt-8">
             <div class="bg-white rounded-lg p-4 text-center">
                 <p class="font-bold text-sm">Pi 5</p>
@@ -268,7 +288,7 @@
                 <p class="text-zinc-500 text-xs mt-1">64-bit</p>
             </div>
         </div>
-        <p class="text-zinc-400 text-xs mt-4">Pi 2 and Pi 3 are in maintenance mode. We recommend Pi 4 or later for new installations.</p>
+        <p class="text-zinc-500 text-xs mt-4">Pi 2 and Pi 3 are in maintenance mode. We recommend Pi 4 or later for new installations. Rock Pi, Orange Pi, Banana Pi and similar boards run via Armbian; see <a class="text-brand-purple underline underline-offset-2 hover:no-underline" href="/get-started/#supported-hardware">supported hardware</a>.</p>
     </div>
 </section>
 

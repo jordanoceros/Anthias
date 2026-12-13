@@ -9,10 +9,11 @@ from celery.exceptions import SoftTimeLimitExceeded
 from requests import exceptions
 from requests import post as requests_post
 
+from anthias_common import touch_stats
 from anthias_common.device_helper import parse_cpu_info
 from anthias_common.utils import connect_to_redis, is_balena_app, is_ci
 from anthias_common.version import get_anthias_release
-from anthias_server.app.models import Asset
+from anthias_server.app.models import Asset, is_interactive
 from anthias_server.lib.diagnostics import get_git_branch, get_git_short_hash
 from anthias_server.settings import settings
 
@@ -79,7 +80,102 @@ def _get_asset_counts() -> dict[str, int]:
     return result
 
 
-def _build_payload() -> dict[str, object]:
+def _touch_setup() -> dict[str, object]:
+    """Whether touch is set up on this screen (SIRI-2498)."""
+    try:
+        interactive = sum(
+            1
+            for metadata in Asset.objects.filter(
+                is_enabled=True, mimetype='webpage'
+            ).values_list('metadata', flat=True)
+            if is_interactive(metadata)
+        )
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.debug('interactive asset count failed: %s', exc)
+        interactive = 0
+    try:
+        home_set = Asset.objects.filter(touch_home=True).exists()
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.debug('touch home lookup failed: %s', exc)
+        home_set = False
+    try:
+        attached = touch_stats.touchscreen_attached(r)
+    except Exception as exc:
+        logger.debug('touchscreen lookup failed: %s', exc)
+        attached = False
+    return {
+        'asset_interactive_count': interactive,
+        'touchscreen_attached': attached,
+        'touch_home_set': home_set,
+    }
+
+
+def _touch_snapshot() -> dict[str, int]:
+    try:
+        return touch_stats.snapshot(r)
+    except Exception as exc:
+        logger.debug('touch stats read failed: %s', exc)
+        return {}
+
+
+def _touch_activity_event(stats: dict[str, int]) -> dict[str, object] | None:
+    """What visitors did with touch since the last report: how many
+    used an interactive page and for how long. Only counts."""
+    if not any(stats.values()):
+        return None
+    return {
+        'name': 'touch_activity',
+        'params': {f'touch_{name}': value for name, value in stats.items()},
+    }
+
+
+def _multi_screen_role() -> tuple[bool, bool]:
+    """``(is_controller, is_managed)`` for this device.
+
+    Degrades to ``(False, False)`` on any fault, like the asset counts:
+    telemetry must never crash the worker.
+    """
+    try:
+        from anthias_server.controller.mode import controller_enabled
+        from anthias_server.lib.management import is_managed
+
+        return controller_enabled(), is_managed()
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.debug('multi-screen role lookup failed: %s', exc)
+        return False, False
+
+
+def _controller_health_event() -> dict[str, object] | None:
+    """Anonymous health counts for the screens this controller manages.
+
+    Built from what the status poll already stored, so it costs no
+    request to any screen. Only counts are sent: no screen names,
+    addresses, fingerprints or versions. ``None`` on any fault.
+    """
+    try:
+        from django.utils import timezone
+
+        from anthias_server.controller.health import cluster_summary
+        from anthias_server.controller.models import Node
+
+        params = cluster_summary(Node.objects.all(), timezone.now())
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception as exc:
+        logger.debug('controller health summary failed: %s', exc)
+        return None
+    return {'name': 'controller_health', 'params': params}
+
+
+def _build_payload(
+    touch: dict[str, int] | None = None,
+) -> dict[str, object]:
     # GA4 conventions: lowercase snake_case event + param names, boolean
     # values for `is_*` flags. Names are device-neutral now that x86 is
     # a first-class device_type — `device_type` is the board variant
@@ -114,15 +210,35 @@ def _build_payload() -> dict[str, object]:
         'tls_enabled': bool(settings['use_ssl']),
     }
     params.update(_get_asset_counts())
+    params.update(_touch_setup())
+    # Multi-screen adoption: how many devices are controllers, and how
+    # many are screens managed by one.
+    is_controller, is_managed = _multi_screen_role()
+    params['is_controller'] = is_controller
+    params['is_managed'] = is_managed
+    events: list[dict[str, object]] = [
+        {'name': 'device_active', 'params': params}
+    ]
+    # A controller also reports the health of the screens it manages,
+    # as a separate event so device_active stays under GA4's
+    # 25-parameter limit.
+    if is_controller:
+        health_event = _controller_health_event()
+        if health_event is not None:
+            events.append(health_event)
+    touch_event = _touch_activity_event(touch or {})
+    if touch_event is not None:
+        events.append(touch_event)
     return {
         'client_id': _get_device_id(),
-        'events': [{'name': 'device_active', 'params': params}],
+        'events': events,
     }
 
 
 def send_telemetry() -> bool:
     """
-    Emit a single GA4 ``device_active`` event for this device.
+    Emit the GA4 ``device_active`` event for this device, plus a
+    ``controller_health`` event when it is a multi-screen controller.
     Rate-limited to once per TELEMETRY_COOLDOWN_TTL via Redis so
     frequent celery restarts don't multiply traffic. Returns True if an
     event was sent.
@@ -141,13 +257,17 @@ def send_telemetry() -> bool:
         f'?measurement_id={ANALYTICS_MEASURE_ID}'
         f'&api_secret={ANALYTICS_API_SECRET}'
     )
+    touch = _touch_snapshot()
     try:
-        requests_post(
+        response = requests_post(
             url,
-            data=json.dumps(_build_payload()),
+            data=json.dumps(_build_payload(touch)),
             headers={'content-type': 'application/json'},
             timeout=ANALYTICS_TIMEOUT,
         )
+        # A rejected send (4xx/5xx) is a failed send too: keep the touch
+        # counters and leave the cooldown unset so it is retried.
+        response.raise_for_status()
     except exceptions.RequestException as exc:
         # Don't set the cooldown — let the next beat tick retry.
         logger.debug('Telemetry POST failed: %s', exc)
@@ -159,4 +279,9 @@ def send_telemetry() -> bool:
     # SET and EXPIRE would leave the cooldown key without a TTL,
     # silencing telemetry permanently.
     r.set(TELEMETRY_COOLDOWN_KEY, '1', ex=TELEMETRY_COOLDOWN_TTL)
+    if any(touch.values()):
+        try:
+            touch_stats.consume(r, touch)
+        except Exception as exc:
+            logger.debug('touch stats reset failed: %s', exc)
     return True
