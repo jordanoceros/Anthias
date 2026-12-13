@@ -2,7 +2,7 @@
 
 check previews versions. update selects components and runs an approved plan
 now. prepare and queue schedule a single interactive Friday run. apply resumes
-that window. setup installs the pinned balena SDK using Node.js 24 LTS and npm.
+that window. setup uses balena CLI's matching SDK or installs it with npm.
 There is no recurring job. App releases require Git for Windows
 authenticated for push to jordanoceros/Anthias, Python 3.11+, and balena access.
 Use Anthias Settings > Get backup when prompted. Keep the workstation awake,
@@ -36,7 +36,12 @@ STATE = ROOT / "active.json"
 TOKEN = None
 COMPONENTS = ("os", "supervisor", "app")
 SDK_DIR = ROOT / "sdk"
-SDK_VERSION = "23.2.20"
+SDK_VERSION = "23.4.0"
+CLI = Path.home() / "AppData/Local/Programs/balena-cli"
+
+def bundled_sdk():
+    meta = CLI / "node_modules/balena-sdk/package.json"
+    return (CLI / "bin/node.exe").is_file() and meta.is_file() and json.loads(meta.read_text(encoding="utf8"))["version"] == SDK_VERSION
 
 # Use balena's board-specific HUP eligibility rules and its managed release
 # operations. dataDirectory:false keeps the SDK session token in memory.
@@ -98,6 +103,9 @@ main().catch(e => {console.error(e.message);process.exitCode=1;});
 """
 
 def setup_sdk():
+    if bundled_sdk():
+        print("Using balena CLI's bundled Node and SDK",SDK_VERSION)
+        return
     npm = shutil.which("npm.cmd")
     require(npm, "Install Node.js 24 LTS with npm, then rerun setup.")
     SDK_DIR.mkdir(parents=True, exist_ok=True)
@@ -105,12 +113,13 @@ def setup_sdk():
                     "--save-exact","balena-sdk@"+SDK_VERSION],cwd=SDK_DIR,check=True)
 
 def sdk(uuid, parts, action="plan", part=None, target=None):
-    node = shutil.which("node")
-    require(node and (SDK_DIR/"node_modules/balena-sdk/package.json").exists(),
+    directory = CLI if bundled_sdk() else SDK_DIR
+    node = str(CLI / "bin/node.exe") if directory == CLI else shutil.which("node")
+    require(node and (directory/"node_modules/balena-sdk/package.json").exists(),
             "Run the script's setup command once with Node.js 24 LTS installed.")
     request = dict(token=TOKEN,uuid=uuid,parts=parts,action=action,part=part,target=target)
     result = subprocess.check_output([node,"-e",SDK_JS],input=json.dumps(request),
-                                     text=True,cwd=SDK_DIR,timeout=180)
+                                     text=True,cwd=directory,timeout=180)
     return json.loads(result)
 
 def selection(value):
@@ -332,7 +341,7 @@ def rid(item,key):
     return (item.get(key) or {}).get("__id")
 
 def device(i):
-    return bal(f"device({int(i)})?$select=id,device_name,uuid,is_online,overall_status,is_pinned_on__release,is_running__release,should_be_running__release,belongs_to__application")["d"][0]
+    return bal(f"device({int(i)})?$select=id,device_name,uuid,ip_address,is_web_accessible,is_online,overall_status,is_pinned_on__release,is_running__release,should_be_running__release,belongs_to__application")["d"][0]
 
 def setpin(i, release):
     bal(f"device({int(i)})",data={"is_pinned_on__release":release},method="PATCH")
@@ -563,6 +572,8 @@ def apply(s, expected, manual=False):
                     print(f"{d['name']} {part}: {t['from']} -> {t['version']}")
             if app_update: print(d["name"],"Anthias ->",s["tag"])
             if not any(x["stage"]=="done" for x in s["devices"].values()): print("First screen (canary):",d["name"])
+            d["address"]=live["ip_address"]
+            d["public_url_enabled"]=live["is_web_accessible"]
             d["backup"],_=backup(s,i,"before")
             require(input("Type the device name to start its update: ").strip()==d["name"],"Device approval withheld.")
             d["stage"]="update"
@@ -578,6 +589,10 @@ def apply(s, expected, manual=False):
                 if pin!=target: setpin(i,target)
             print("Waiting for",d["name"],"to install the approved release.")
             until(lambda: (lambda x: x["is_online"] and x["overall_status"]=="operational" and rid(x,"is_running__release")==target)(device(i)),240,d["name"])
+            current=device(i)
+            require(current["uuid"]==d["uuid"] and current["ip_address"]==d["address"] and
+                    current["is_web_accessible"]==d["public_url_enabled"],
+                    "Device identity, network address or public URL setting changed. Further screens held.")
             _,after=backup(s,i,"after")
             require(inventory_archive(Path(d["backup"]))==after,"Playlist, schedule or media differs. Further screens are held. Inspect the before/after archives.")
             require(input("Watch the screen cycle through its expected assets. Type PLAYBACK OK when verified: ").strip()=="PLAYBACK OK","Playback not confirmed. Remaining screens held.")

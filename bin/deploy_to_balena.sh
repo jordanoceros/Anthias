@@ -123,7 +123,13 @@ if [[ -z "${DEV_MODE+x}" ]]; then
 
     prepare_balena_file
 
-    balena push --source ./balena-deploy $FLEET
+    if [[ -n "${GITHUB_RUN_ID:-}" && -n "${GITHUB_RUN_ATTEMPT:-}" ]]; then
+        balena push --source ./balena-deploy "$FLEET" \
+            --note "[View Anthias logo](https://raw.githubusercontent.com/jordanoceros/Anthias/${GITHUB_SHA}/.balena/anthias-icon-512.png) · [Release source](https://github.com/jordanoceros/Anthias/commit/${GITHUB_SHA})" \
+            --release-tag anthias-build "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+    else
+        balena push --source ./balena-deploy "$FLEET"
+    fi
 else
     echo "Running in dev mode..."
 

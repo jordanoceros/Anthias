@@ -40,3 +40,8 @@ jobs:
           chmod +x ./bin/deploy_to_balena.sh
           # Pin both fleets to the published v2026.12.0 images.
           ./bin/deploy_to_balena.sh --board ${{ matrix.board }} --fleet ${{ matrix.fleet }} --short-hash 3a48f1f
+          # Attach the PNG to this job's exact release, even if a newer build exists.
+          release_id=$(balena release list "${{ matrix.fleet }}" --json | jq -er --arg job "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" '
+            [.[] | select(.status == "success" and any(.release_tag[]?; .tag_key == "anthias-build" and .value == $job)) | .id]
+            | if length == 1 then .[0] else error("Missing or ambiguous Anthias release") end')
+          balena release-asset upload "$release_id" .balena/anthias-icon-512.png --key logo
