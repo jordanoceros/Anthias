@@ -1,0 +1,107 @@
+name: Monthly Anthias maintenance
+on:
+  schedule:
+    - cron: '0 6 * * 5'
+      timezone: America/New_York
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/anthias-monthly.yml
+      - .balena/monthly/**
+permissions:
+  contents: read
+
+jobs:
+  window:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+      mode: ${{ steps.gate.outputs.mode }}
+    steps:
+      - id: gate
+        env:
+          TZ: America/New_York
+        run: |
+          mode=check
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            if (( $(date +%-d) > 7 )); then exit 0; fi
+            [[ $(date +%u:%H) == 5:06 && "$GITHUB_RUN_ATTEMPT" == 1 ]] || { echo "Outside start window or repeated attempt"; exit 1; }
+            mode=scheduled
+          fi
+          echo "run=yes" >> "$GITHUB_OUTPUT"
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+  update:
+    needs: window
+    if: needs.window.outputs.run == 'yes' && github.ref == 'refs/heads/master' && github.repository == 'jordanoceros/Anthias'
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    concurrency:
+      group: balena-deploy-refs/heads/master
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      TZ: America/New_York
+      MODE: ${{ needs.window.outputs.mode }}
+
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Select stable milestone and prepare isolated merge
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export STATE="$RUNNER_TEMP/anthias-state"
+          echo "STATE=$STATE" >> "$GITHUB_ENV"
+          echo "NODE_PATH=$RUNNER_TEMP/lib/node_modules" >> "$GITHUB_ENV"
+          python3 .balena/monthly/plan.py
+      - name: Install balena tooling
+        if: steps.plan.outputs.run == 'yes'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/lib" --ignore-scripts --no-audit --no-fund balena-sdk@23.4.0 ssh2@1.17.0
+          npm install -g balena-cli@26.3.0 --no-audit --no-fund
+          python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
+      - name: Verify access, inventory and backups
+        if: steps.plan.outputs.run == 'yes'
+        env:
+          BALENA_TOKEN: ${{ secrets.BALENA_TOKEN }}
+        run: node .balena/monthly/rollout.cjs prepare
+      - uses: actions/upload-artifact@v4
+        if: steps.plan.outputs.deploy == 'yes'
+        with:
+          name: encrypted-recovery-${{ github.run_id }}
+          path: ${{ env.STATE }}/*.encrypted
+          if-no-files-found: error
+          retention-days: 45
+          compression-level: 0
+      - name: Publish the reviewed merge
+        if: steps.plan.outputs.deploy == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          git -C "$STATE/candidate" push origin HEAD:refs/heads/master
+      - name: Hold both screens, build both fleets and verify one screen at a time
+        if: steps.plan.outputs.deploy == 'yes'
+        env:
+          BALENA_TOKEN: ${{ secrets.BALENA_TOKEN }}
+        run: node .balena/monthly/rollout.cjs deploy
+      - name: Clean up temporary balena access
+        if: always() && steps.plan.outputs.run == 'yes'
+        env:
+          BALENA_TOKEN: ${{ secrets.BALENA_TOKEN }}
+        run: |
+          if test -f "$STATE/key-id"; then node .balena/monthly/rollout.cjs cleanup; fi
+          if [[ "${{ job.status }}" != success ]]; then
+            echo "Maintenance interrupted. Check the current device pins, backup and failed step before resuming." >> "$GITHUB_STEP_SUMMARY"
+          fi
+

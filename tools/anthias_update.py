@@ -30,7 +30,7 @@ from urllib.request import Request, urlopen
 FORK = "jordanoceros/Anthias"
 UPSTREAM = "Screenly/Anthias"
 FLEETS = {"it71/anthias-pi3": "pi3", "it71/anthias-pi5": "pi5"}
-WF = ".github/workflows/balena-deploy.yml"
+WF = ".balena/monthly/image-pin"
 ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AnthiasReleaseOperator"
 STATE = ROOT / "active.json"
 TOKEN = None
@@ -683,3 +683,4 @@ if __name__=="__main__":
         if "--approved" in sys.argv:
             input("Press Enter to close.")
         sys.exit(1)
+
